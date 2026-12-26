@@ -274,9 +274,53 @@ ask() {
 confirm() {
     local a def=${2:-n}
     if ((YES)); then [[ $def == y ]]; return; fi
-    printf '%s [%s]: ' "$1" "$([[ $def == y ]] && echo 'Д/н' || echo 'д/Н')" >&2
+    printf '%s [%s]: ' "$1" "$([[ $def == y ]] && echo 'Y/n' || echo 'y/N')" >&2
     IFS= read -r a <&3 || return 1
     case ${a:-$def} in y | Y | yes | д | Д | да | Да | ДА) return 0 ;; *) return 1 ;; esac
+}
+
+# choose ПЕРЕМЕННАЯ "заголовок" "значение по умолчанию" проверка "значение|подпись" ...
+# Показывает нумерованный список и возвращает выбранное значение.
+choose() {
+    local -n _ch_out=$1
+    local _ch_q=$2 _ch_def=$3 _ch_check=$4
+    shift 4
+    local -a _ch_vals=() _ch_labels=()
+    local _ch_item _ch_i _ch_a _ch_defnum=1
+    for _ch_item in "$@"; do
+        _ch_vals+=("${_ch_item%%|*}")
+        _ch_labels+=("${_ch_item#*|}")
+    done
+    if [[ -n $_ch_out ]]; then
+        "$_ch_check" "$_ch_out" || die "неправильное значение «$_ch_out» ($_ch_q)"
+        return 0
+    fi
+    for _ch_i in "${!_ch_vals[@]}"; do
+        [[ ${_ch_vals[$_ch_i]} == "$_ch_def" ]] && _ch_defnum=$((_ch_i + 1))
+    done
+    if ((YES)); then
+        [[ -n $_ch_def ]] || die "нужен параметр: $_ch_q. Список параметров: wired-vpn help"
+        _ch_out=$_ch_def
+        return 0
+    fi
+    printf '%s\n' "$_ch_q" >&2
+    for _ch_i in "${!_ch_vals[@]}"; do
+        printf '  %s) %s\n' "$((_ch_i + 1))" "${_ch_labels[$_ch_i]}" >&2
+    done
+    while :; do
+        printf 'Выберите цифру [%s]: ' "$_ch_defnum" >&2
+        IFS= read -r _ch_a <&3 || die "ввод прерван"
+        _ch_a=${_ch_a//[[:space:]]/}
+        if [[ -z $_ch_a ]]; then _ch_out=${_ch_vals[$((_ch_defnum - 1))]}; return 0; fi
+        if [[ $_ch_a =~ ^[0-9]+$ ]] && ((_ch_a >= 1 && _ch_a <= ${#_ch_vals[@]})); then
+            _ch_out=${_ch_vals[$((_ch_a - 1))]}
+            return 0
+        fi
+        for _ch_i in "${!_ch_vals[@]}"; do
+            if [[ $_ch_a == "${_ch_vals[$_ch_i]}" ]]; then _ch_out=$_ch_a; return 0; fi
+        done
+        warn "Нет такого варианта. Введите число от 1 до ${#_ch_vals[@]}."
+    done
 }
 
 # ---------- система ----------
@@ -1339,22 +1383,28 @@ cmd_install_vless() {
     say "  • SSL/TLS → режим Full (strict)"
     say "  • Network → WebSockets включены"
     say ""
+    say "Enter — согласиться со значением в [скобках]. В вопросах с вариантами введите цифру."
+    say ""
     O_DOMAIN=${O_DOMAIN,,}
-    ask O_DOMAIN "Домен для VPN (например, vpn.example.com)" "$(st DOMAIN)" is_domain
+    ask O_DOMAIN "Домен для VLESS (например, test.example.com)" "$(st DOMAIN)" is_domain
     domain=$O_DOMAIN
     preflight_nginx "$domain"
-    ask O_EMAIL "Почта для Let's Encrypt (или - чтобы не указывать)" "$(st LE_EMAIL -)" is_email
+    ask O_EMAIL "Email для Let's Encrypt (Enter или - — без почты)" "$(st LE_EMAIL -)" is_email
     email=$O_EMAIL
     if cert_ok "$domain"; then cert=$(st CERT_METHOD http); else
-        ask O_CERT "Проверка домена: http (через порт 80) или dns (через токен Cloudflare)" "$(st CERT_METHOD http)" is_cert_method
+        choose O_CERT "Как подтвердить домен для Let's Encrypt?" "$(st CERT_METHOD http)" is_cert_method \
+            "http|HTTP-01 — через порт 80 (проще; Always Use HTTPS выключить)" \
+            "dns|DNS-01 — через Cloudflare API-токен (порт 80 не нужен)"
         cert=$O_CERT
         if [[ $cert == dns && ! -f $CF_INI && -z ${WIRED_CF_TOKEN:-} ]] && ((YES)); then die "для --cert dns нужна переменная окружения WIRED_CF_TOKEN"; fi
     fi
-    ask O_DECOY "Куда отправлять посторонних (заглушка)" "$(st DECOY https://www.wikipedia.org/)" is_url
+    ask O_DECOY "URL-заглушка для посторонних запросов" "$(st DECOY https://www.wikipedia.org/)" is_url
     decoy=$O_DECOY
     ask O_XRAY_PORT "Внутренний порт Xray" "$(st XRAY_PORT 10000)" is_port
     xport=$O_XRAY_PORT
-    ask O_EXIT "Выход: direct (IP сервера) или ip2 (второй IP)" "$(st VLESS_EXIT direct)" is_exit_vless
+    choose O_EXIT "Куда выходить в интернет?" "$(st VLESS_EXIT direct)" is_exit_vless \
+        "direct|Обычный выход — IP этого сервера" \
+        "ip2|Второй IP — сайты видят второй IP (меняет сеть сервера)"
     exit_mode=$O_EXIT
     [[ $exit_mode != ip2 ]] || ask_dual_ip
     local own
@@ -1420,13 +1470,13 @@ choose_variant() { # три варианта установки mieru → O_EXIT
     local pick="" now=1
     if [[ -z $O_EXIT ]] && ((!YES)); then
         case $(st MIERU_EXIT) in warp) now=2 ;; ip2) now=3 ;; esac
-        say "  1) Обычная установка. Без WARP и второго IP, сайты видят IP сервера"
-        say "  2) Установка с WARP. Сайты видят адрес Cloudflare"
-        say "  3) Установка с двумя IP. Клиенты подключаются к первому, сайты видят второй"
-        ask pick "Выберите вариант" "$now" is_variant
+        say "  1) Обычная установка — сайты видят IP сервера"
+        say "  2) С WARP — сайты видят адрес Cloudflare"
+        say "  3) С двумя IP — клиенты подключаются к первому, сайты видят второй"
+        ask pick "Выберите цифру" "$now" is_variant
         case $pick in 1) O_EXIT=direct ;; 2) O_EXIT=warp ;; 3) O_EXIT=ip2 ;; esac
     fi
-    ask O_EXIT "Вариант установки: direct (обычная), warp или ip2 (два IP)" "$(st MIERU_EXIT direct)" is_exit_mieru
+    ask O_EXIT "Вариант установки (direct / warp / ip2)" "$(st MIERU_EXIT direct)" is_exit_mieru
 }
 
 cmd_install_mieru() {
