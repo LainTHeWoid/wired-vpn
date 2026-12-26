@@ -1,0 +1,12 @@
+# Личные конфиги с настоящими адресами и ключами
+clash_*.yaml
+clash.yaml
+*.env
+*.ini
+*.key
+*.pem
+*.pb
+vless.txt
+mieru.txt
+mieru-client.json
+wired-report.txt
