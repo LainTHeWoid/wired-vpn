@@ -16,10 +16,20 @@
 Нужен VPS с Ubuntu 22.04+ или Debian 12+ и root-доступом.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh -o /root/wired-install.sh
+sh /root/wired-install.sh
 ```
 
-Можно и без загрузки с GitHub: скопируйте папку на сервер и запустите `sudo sh install.sh`.
+Так меню установки сможет читать ответы с клавиатуры. Вариант `curl … | sudo sh` для интерактивной установки не подходит: он годится только для неинтерактивного запуска с `--yes`.
+
+Если заходите под обычным пользователем, а не root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh -o /tmp/wired-install.sh
+sudo sh /tmp/wired-install.sh
+```
+
+Можно и без загрузки с GitHub: скопируйте папку на сервер и запустите `sh install.sh`.
 
 Откроется меню. В конце установщик покажет ссылку `vless://` или `mierus://` и создаст профиль Clash. Потом меню открывается командой `wired-vpn`.
 
