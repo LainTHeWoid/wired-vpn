@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.0 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.1 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.0"
+readonly WV_VERSION="0.2.1"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -46,6 +46,8 @@ readonly ACME_ROOT=/var/www/wired-vpn-acme
 readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/clash.yaml и vless.txt
 # Сети Cloudflare, https://www.cloudflare.com/ips-v4
 readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
+# Общие адреса Cloudflare из разных сетей: любой домен с оранжевым облаком открывается через каждый из них
+readonly CF_KNOWN="188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
 readonly LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/wired-vpn-nginx.sh
 readonly CF_INI=$ETC/cloudflare.ini
 readonly MITA_JSON=$ETC/mita.json
@@ -132,22 +134,12 @@ candy_stop() {
     printf '\r\e[K' >&2
 }
 
-# Кадры из success.txt → строки с цветами. Кадры разделены байтом 1, первый — порядок показа
-art_frames() { # файл высота число_цветов
-    awk -v want="$2" -v colors="$3" '
-        function paint(l) { return l == " " || !(l in pal) ? "" : "\033[" pal[l] "m" }
+# Кадры из success.txt → строки для экрана. Кадры разделены байтом 1, первый — порядок показа
+art_frames() { # файл высота
+    awk -v want="$2" '
         $1 == "size" { on = ($3 == want); w = $2; h = $3; left = 0; next }
         !on { next }
-        left > 0 {
-            left--; t = substr($0, 1, w); c = substr($0, w + 2, w); gsub(/[^ -~]/, " ", t); s = ""; prev = " "
-            for (i = 1; i <= length(t); i++) {
-                l = substr(c, i, 1); if (l == "") l = " "
-                if (l != prev && l != " ") { s = s paint(l); prev = l }
-                s = s substr(t, i, 1)
-            }
-            printf "%s%s\033[K\n", s, (colors >= 8 ? "\033[0m" : ""); next
-        }
-        $1 == "colors" && colors >= 8 { for (i = 2; i <= NF; i++) { split($i, a, /[=\/]/); pal[a[1]] = colors >= 256 ? "38;5;" (a[2] + 0) : a[3] + 0 } }
+        left > 0 { left--; t = substr($0, 1, w); gsub(/[^ -~]/, " ", t); printf "%s\033[K\n", t; next }
         $1 == "order" { sub(/^order /, ""); order = $0 }
         $1 == "final" { printf "%s|%d", order, $2 }
         $1 == "frame" { printf "\001"; left = h }' "$1"
@@ -163,7 +155,7 @@ celebrate() {
         if ((h < rows && w < cols && h > best)); then best=$h; fi
     done < <(grep -E '^size [0-9]+ [0-9]+$' "$art")
     ((best)) || return 0
-    mapfile -d $'\001' -t frames < <(art_frames "$art" "$best" "$COLORS")
+    mapfile -d $'\001' -t frames < <(art_frames "$art" "$best")
     order=${frames[0]%|*} final=${frames[0]#*|}
     for ((i = 0; i < 6; i++)); do read -ra seq <<<"${seq[*]} $order"; done
     trap 'stop=1' INT
@@ -1397,7 +1389,7 @@ rules:
   - DOMAIN-SUFFIX,checkip.amazonaws.com,DIRECT
 
   - GEOIP,RU,DIRECT
-  - MATCH,PROXY
+  - MATCH,WIRED
 EOF
 }
 
@@ -1440,20 +1432,33 @@ domain_ips() { # домен — все его IPv4 без повторов, по
     } | sort -uV
 }
 
-# Адреса Cloudflare для профиля Clash. Всё остальное отбрасываем: без оранжевого облака домен
+# Адреса Cloudflare, на которые указывает домен. Всё остальное отбрасываем: без оранжевого облака домен
 # указывает на сам сервер, а его адреса в профиле VLESS быть не должно
 cf_refresh() {
     local d ip got="" all=()
     d=$(st DOMAIN)
     mapfile -t all < <(domain_ips "$d")
     for ip in "${all[@]}"; do if is_cf_ip "$ip"; then got+="${got:+ }$ip"; fi; done
-    if ((${#all[@]} == 0)) && [[ -n $(st CF_IPS) ]]; then
-        warn "DNS не ответил, в профиле Clash остались прежние адреса Cloudflare"
+    if ((${#all[@]} == 0)); then
+        warn "DNS не ответил: адреса домена в профиле Clash остались прежними"
         return 0
     fi
     ST[CF_IPS]=$got
-    if [[ -n $got ]]; then ok "Адреса Cloudflare в профиле Clash: ${got// /, }"
-    else warn "У $d пока нет адресов Cloudflare, в профиле Clash только сам домен. Включите оранжевое облако и повторите: wired-vpn install-vless --yes"; fi
+    if [[ -n $got ]]; then
+        got=$(cf_pool)
+        ok "Адреса Cloudflare в профиле Clash: ${got// /, }"
+    else warn "Облако у $d серое: VLESS идёт к серверу напрямую, его IP виден провайдеру. Включите оранжевое облако в Cloudflare, профиль Clash менять не нужно"; fi
+}
+
+# Адреса для профиля Clash, от 4 до 6 без повторов: до трёх своих у домена, остальные общие.
+# Сначала общие из других сетей, чем свои: провайдер обычно закрывает сеть целиком
+cf_pool() {
+    local ip pool=()
+    read -ra pool <<<"$(st CF_IPS)"
+    pool=("${pool[@]:0:3}")
+    for ip in $CF_KNOWN; do [[ " ${pool[*]}" == *" ${ip%.*.*}."* ]] || pool+=("$ip"); done
+    for ip in $CF_KNOWN; do ((${#pool[@]} >= 6)) || [[ " ${pool[*]} " == *" $ip "* ]] || pool+=("$ip"); done
+    echo "${pool[*]}"
 }
 
 clash_vless() { # имя адрес
@@ -1476,8 +1481,10 @@ clash_vless() { # имя адрес
 EOF
 }
 
+list() { local s; printf -v s '%s, ' "$@"; printf '%s' "${s%, }"; } # a b c → a, b, c
+
 render_clash() { # vless(0|1) mieru(0|1)
-    local names=() ip list
+    local pool=() main=() ip check=$'    url: https://www.gstatic.com/generate_204\n    interval: 300\n    lazy: true'
     # Напрямую, мимо VPN. Первым отвечает DoH или обычный DNS: если провайдер закрыл одно, работает другое
     local dns='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
     cat <<EOF
@@ -1493,7 +1500,7 @@ dns:
   default-nameserver: [1.1.1.1, 8.8.8.8]
   proxy-server-nameserver: $dns
   direct-nameserver: $dns
-  nameserver: ["https://1.1.1.1/dns-query#PROXY", "https://8.8.8.8/dns-query#PROXY"]
+  nameserver: ["https://1.1.1.1/dns-query#WIRED", "https://8.8.8.8/dns-query#WIRED"]
   nameserver-policy:
     "geosite:category-ru": $dns
     "+.ru,+.su,+.xn--p1ai": $dns
@@ -1501,16 +1508,17 @@ dns:
 proxies:
 EOF
     if (($1)); then
-        names+=(vless-ws)
-        clash_vless vless-ws "$(st DOMAIN)"
-        # Те же настройки, но адрес уже известен: работают, когда закрыт один из адресов или не отвечает DNS
-        for ip in $(st CF_IPS); do
-            names+=("vless-cf-${#names[@]}")
-            clash_vless "${names[-1]}" "$ip"
+        # Один и тот же сервер через разные адреса Cloudflare. DNS для них не нужен
+        for ip in $(cf_pool); do
+            pool+=("vless-cf-$((${#pool[@]} + 1))")
+            clash_vless "${pool[-1]}" "$ip"
         done
+        # Адреса ещё и сами по себе: если первый закрыт, в начале, пока скорость не измерена, группа CLOUDFLARE
+        # не отвечает. Тогда нужен другой адрес Cloudflare, а не mieru с открытым IP сервера
+        main+=(CLOUDFLARE "${pool[@]}")
     fi
     if (($2)); then
-        names+=(mieru)
+        main+=(mieru)
         cat <<EOF
   - name: mieru
     type: mieru
@@ -1524,13 +1532,14 @@ EOF
     traffic-pattern: $TRAFFIC_PATTERN
 EOF
     fi
-    printf '\nproxy-groups:\n  - name: PROXY\n'
-    if ((${#names[@]} > 1)); then
-        printf -v list '%s, ' "${names[@]}"
-        printf '    type: fallback\n    proxies: [%s]\n    url: https://www.gstatic.com/generate_204\n    interval: 30\n\n' "${list%, }"
-    else
-        printf '    type: select\n    proxies: [%s, DIRECT]\n\n' "${names[0]}"
+    if (($1)); then
+        main+=(vless-ws)
+        clash_vless vless-ws "$(st DOMAIN)"
     fi
+    # Выбирать вручную нечего, и DIRECT здесь быть не должно: Clash Verge помнит выбор из старых профилей
+    printf '\nproxy-groups:\n  - name: WIRED\n    type: fallback\n    proxies: [%s]\n%s\n' "$(list "${main[@]}")" "$check"
+    ((!$1)) || printf '  - name: CLOUDFLARE\n    type: url-test\n    proxies: [%s]\n%s\n    tolerance: 50\n' "$(list "${pool[@]}")" "$check"
+    echo
     clash_rules
 }
 

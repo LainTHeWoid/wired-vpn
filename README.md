@@ -1,4 +1,4 @@
-# WIRED VPN 0.2.0
+# WIRED VPN 0.2.1
 
 [![tests](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml/badge.svg)](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml)
 
@@ -16,14 +16,14 @@
 Нужен VPS с Ubuntu 22.04+ или Debian 12+ и root-доступом.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh | sudo sh
 ```
 
 Можно и без загрузки с GitHub: скопируйте папку на сервер и запустите `sudo sh install.sh`.
 
 Откроется меню. В конце установщик покажет ссылку `vless://` или `mierus://` и создаст профиль Clash. Потом меню открывается командой `wired-vpn`.
 
-Когда всё установилось, в терминале проигрывается короткая ASCII-анимация. Любая клавиша её пропускает. Без терминала и в слишком маленьком окне её нет. Цвета отключает переменная `NO_COLOR=1`.
+Когда всё установилось, в терминале проигрывается короткая чёрно-белая ASCII-анимация. Любая клавиша её пропускает. Без терминала и в слишком маленьком окне её нет. Цвета в остальном выводе отключает переменная `NO_COLOR=1`.
 
 ### Перед установкой VLESS
 
@@ -42,18 +42,22 @@ curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/instal
 
 ### Несколько адресов Cloudflare
 
-Cloudflare отдаёт домен сразу с нескольких IP. Установщик узнаёт их и кладёт в профиль Clash отдельными серверами:
+Любой домен за Cloudflare открывается через любой адрес Cloudflare. Поэтому установщик кладёт в профиль Clash ваш сервер от четырёх до шести раз, каждый раз с другим адресом. Провайдер закроет один, останутся другие.
 
-| Сервер в Clash | Куда подключается |
+Выбирать в Clash ничего не нужно. Все сайты, кроме российских и проверок IP, идут в группу `WIRED`. Она берёт первое, что работает:
+
+| В группе `WIRED` | Что это |
 |---|---|
-| `vless-ws` | к домену, адрес узнаёт сам Clash |
-| `vless-cf-1`, `vless-cf-2`, … | сразу к одному из адресов Cloudflare |
-| `mieru` | к вашему серверу напрямую, если mieru установлен |
+| `CLOUDFLARE` | самый быстрый из серверов `vless-cf-1` … `vless-cf-6`, у каждого свой адрес Cloudflare |
+| `vless-cf-1` … `vless-cf-6` | они же по очереди, если в начале самый быстрый ещё не выбран |
+| `mieru` | ваш сервер напрямую, если mieru установлен |
+| `vless-ws` | тот же VLESS, но по имени домена. Запасной на случай, если адреса из профиля перестали работать |
 
-Все они в группе `PROXY`. Раз в 30 секунд Clash проверяет их и берёт первый рабочий сверху. Если провайдер закрыл один адрес Cloudflare или не отвечает DNS, соединение переходит на следующий.
+Clash проверяет серверы раз в 5 минут и только пока через них кто-то ходит. Другой адрес он берёт, если тот быстрее хотя бы на 50 мс. `DIRECT` в группе нет: мимо VPN сайт откроется только по правилу.
 
-- Адреса установщик спрашивает у `1.1.1.1` и `dns.google` по HTTPS. Если на сервере есть `dig`, то ещё и у DNS-серверов самой зоны.
-- В профиль попадают только адреса из [сетей Cloudflare](https://www.cloudflare.com/ips-v4). Пока облако у A-записи серое, `vless-cf-…` в профиле не будет: иначе там оказался бы IP вашего сервера.
+- До трёх адресов берутся у вашего домена, остальные общие и из других сетей Cloudflare. Повторов нет.
+- Адреса домена установщик спрашивает у `1.1.1.1` и `dns.google` по HTTPS. Если на сервере есть `dig`, то ещё и у DNS-серверов самой зоны.
+- В `vless-cf-…` попадают только адреса из [сетей Cloudflare](https://www.cloudflare.com/ips-v4), IP вашего сервера там не будет. Пока облако у A-записи серое, эти серверы не работают и Clash идёт через `mieru` или `vless-ws`. Включите облако, и они заработают, профиль менять не нужно.
 - Список обновляется при каждой установке, изменении и команде `wired-vpn subscription`. Если подписки нет, хватит `wired-vpn install-vless --yes`: ключи и ссылка останутся прежними. Потом добавьте в Clash новый `clash.yaml`.
 
 DNS в профиле: `1.1.1.1` и `8.8.8.8`, по HTTPS и обычный. Имена российских сайтов идут туда напрямую, остальные через VPN.
@@ -116,7 +120,7 @@ sudo sh install.sh install-vless --domain vpn.example.com --yes
 ```yaml
 #cloud-config
 runcmd:
-  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh && sh /root/wired-install.sh install-mieru --yes
+  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh && sh /root/wired-install.sh install-mieru --yes
 ```
 
 **Скрипт в панели** (Startup script, запускается от root):
@@ -124,7 +128,7 @@ runcmd:
 ```sh
 #!/bin/sh
 set -e
-curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh
+curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh
 sh /root/wired-install.sh install-mieru --yes
 ```
 

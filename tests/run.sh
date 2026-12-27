@@ -75,7 +75,7 @@ personal() {
 if compgen -G 'clash_*.yaml' >/dev/null; then t "ничего из clash_*.yaml не попало в проект" personal; else no "clash_*.yaml рядом нет — сверять не с чем"; fi
 public_ips() {
     local found nets
-    nets=$(sed -n 's/^readonly CF_NETS="\(.*\)"$/\1/p' server.sh | tr ' ' '\n' | sed 's|/.*||; s/\./\\./g' | paste -sd '|') # общие сети Cloudflare
+    nets=$(sed -nE 's/^readonly CF_(NETS|KNOWN)="(.*)"$/\2/p' server.sh | tr ' ' '\n' | sed 's|/.*||; s/\./\\./g' | paste -sd '|') # общие сети Cloudflare
     found=$(grep -ohE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "${FILES[@]}" | sort -u |
         grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$)' | grep -vxE "${nets:-нет}|104\.16\.0\.[1-9]")
     [[ -z $found ]] || { echo "$found"; return 1; }
@@ -129,27 +129,59 @@ t "nginx: чужой default_server не трогаем" not grep -q default_ser
 
 echo "Профиль Clash и адреса Cloudflare"
 clash() { srv eval "ST[CF_IPS]='$1'; render_clash $2 $3"; } # адреса vless mieru
-clash "104.16.0.1 104.16.0.2" 1 1 >"$T/c-both"; clash "104.16.0.1 104.16.0.2" 1 0 >"$T/c-vless"; clash "" 1 0 >"$T/c-domain"; clash "" 1 1 >"$T/c-old"; clash "" 0 1 >"$T/c-mieru"
-group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | grep -E '^    ' | sed 's/^ *//' | paste -sd ' '; }
+clash "104.16.0.1 104.16.0.2" 1 1 >"$T/c-both"; clash "104.16.0.1 104.16.0.2" 1 0 >"$T/c-vless"; clash "" 1 0 >"$T/c-domain"; clash "" 0 1 >"$T/c-mieru"
+group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | awk -v g="$2" '$1 == "-" { on = ($3 == g); next } /^    / && on' | sed 's/^ *//' | paste -sd ' '; } # файл группа
 field() { grep -E "^ +$2: " "$T/$1" | sed 's/.*: //' | sort | uniq -c | tr -s ' ' | sed 's/^ //' | paste -sd ' '; }
-CHECK="url: https://www.gstatic.com/generate_204 interval: 30"
-t "все узлы VLESS и mieru в группе, первый — домен" same "$(group c-both)" "type: fallback proxies: [vless-ws, vless-cf-1, vless-cf-2, mieru] $CHECK"
-t "без mieru: группа из узлов VLESS" same "$(group c-vless)" "type: fallback proxies: [vless-ws, vless-cf-1, vless-cf-2] $CHECK"
-t "адресов нет: домен и mieru" same "$(group c-old)" "type: fallback proxies: [vless-ws, mieru] $CHECK"
-t "один узел: переключать не на что" same "$(group c-domain) | $(group c-mieru)" "type: select proxies: [vless-ws, DIRECT] | type: select proxies: [mieru, DIRECT]"
-t "узлы: домен, потом адреса" same "$(sed -n 's/^    server: //p' "$T/c-vless" | paste -sd ' ')" "vpn.example.com 104.16.0.1 104.16.0.2"
+CHECK="url: https://www.gstatic.com/generate_204 interval: 300 lazy: true"
+KNOWN=$(sed -n 's/^readonly CF_KNOWN="\(.*\)"$/\1/p' server.sh)
+CF6="vless-cf-1, vless-cf-2, vless-cf-3, vless-cf-4, vless-cf-5, vless-cf-6"
+t "WIRED: адреса Cloudflare, потом mieru, домен последним" same "$(group c-both WIRED)" "type: fallback proxies: [CLOUDFLARE, $CF6, mieru, vless-ws] $CHECK"
+t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [CLOUDFLARE, $CF6, vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
+t "CLOUDFLARE: шесть адресов, берётся быстрый" same "$(group c-both CLOUDFLARE)" "type: url-test proxies: [$CF6] $CHECK tolerance: 50"
+t "без VLESS группы CLOUDFLARE нет" not grep -qE 'CLOUDFLARE|vless' "$T/c-mieru"
+no_direct() { # DIRECT бывает только в правилах, а группа со старым именем PROXY не встречается нигде
+    local f
+    for f in "$T"/c-*; do
+        ! sed -n '/^proxy-groups:/,/^rules:/p' "$f" | grep -nE 'DIRECT|type: select' || return 1
+        ! grep -n 'PROXY' "$f" || return 1
+        same "$(grep -E '^  - MATCH' "$f")" "  - MATCH,WIRED" || return 1
+        same "$(sed -n '/^rules:/,$p' "$f" | grep -oE ',(DIRECT|[A-Z]+)(,no-resolve)?$' | grep -oE '[A-Z]+' | sort -u | paste -sd ' ')" "DIRECT WIRED" || return 1
+    done
+}
+t "в группах нет DIRECT, имя PROXY нигде не осталось, MATCH ведёт в WIRED" no_direct
+defined() { # каждое имя в группах — это узел или группа из того же файла
+    local f
+    for f in "$T"/c-*; do same "$(sed -n 's/^    proxies: \[\(.*\)\]$/\1/p' "$f" | tr -d ' ' | tr ',' '\n' | sort -u)" "$(sed -n 's/^  - name: //p' "$f" | grep -vx WIRED | sort)" || return 1; done
+}
+t "группы собраны из узлов этого же файла, лишних узлов нет" defined
+t "узлы: адреса домена, общие адреса, сам домен" same "$(sed -n 's/^    server: //p' "$T/c-vless" | paste -sd ' ')" "104.16.0.1 104.16.0.2 $(for i in 1 3 4 2; do cut -d ' ' -f $i <<<"$KNOWN"; done | paste -sd ' ') vpn.example.com"
 t "у каждого узла свой servername, Host, uuid, путь и TLS" same "$(for k in servername Host uuid path tls skip-cert-verify; do field c-vless $k; done | paste -sd ' ')" \
-    "3 vpn.example.com 3 vpn.example.com 3 11111111-2222-4333-8444-555555555555 3 /0a1b2c3d4e5f 3 true 3 false"
+    "7 vpn.example.com 7 vpn.example.com 7 11111111-2222-4333-8444-555555555555 7 /0a1b2c3d4e5f 7 true 7 false"
+pool() { srv eval "ST[CF_IPS]='$1'; cf_pool"; }
+pool_ok() { # какие бы адреса ни были у домена: от 4 до 6, без повторов, все из Cloudflare, сетей не меньше трёх
+    local own p ip n
+    while IFS= read -r own; do
+        ST[CF_IPS]=$own
+        p=$(cf_pool | tr ' ' '\n')
+        n=$(wc -l <<<"$p")
+        for ip in $p; do is_cf_ip "$ip" || { echo "не Cloudflare: $ip"; return 1; }; done
+        ((n >= 4 && n <= 6 && n == $(sort -u <<<"$p" | wc -l))) || { echo "адресов $n: «$own» → $p"; return 1; }
+        (($(cut -d. -f1,2 <<<"$p" | sort -u | wc -l) >= 3)) || { echo "мало сетей: «$own» → $p"; return 1; }
+    done < <(printf '%s\n' "" 104.16.0.1 "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 104.16.0.7 104.16.0.8" "$KNOWN" "$(cut -d ' ' -f 1,2 <<<"$KNOWN")" "$(cut -d ' ' -f 3,4 <<<"$KNOWN")" "$(cut -d ' ' -f 1 <<<"$KNOWN") 104.16.0.1")
+}
+t "пул: 4–6 адресов из разных сетей Cloudflare, без повторов" srv pool_ok
+t "пул: у домена нет адресов — только общие" same "$(pool "" | tr ' ' '\n' | sort)" "$(tr ' ' '\n' <<<"$KNOWN" | sort)"
+t "пул: много своих — берём три, остальное из других сетей" same "$(pool "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5" | cut -d ' ' -f 1-3)" "104.16.0.1 104.16.0.2 104.16.0.3"
 dns() { grep -E "^ +\"?$1\"?: " "$T/c-both" | sed 's/^[^[]*//'; }
 DIRECT_DNS='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
 t "DNS: адрес сервера узнаём у 1.1.1.1 и 8.8.8.8" same "$(dns default-nameserver) $(dns proxy-server-nameserver)" "[1.1.1.1, 8.8.8.8] $DIRECT_DNS"
 t "DNS: российские сайты — напрямую, мимо VPN" same "$(dns direct-nameserver) $(dns geosite:category-ru) $(dns '\+\.ru.*')" "$DIRECT_DNS $DIRECT_DNS $DIRECT_DNS"
-t "DNS: остальные сайты — через VPN" same "$(dns nameserver)" '["https://1.1.1.1/dns-query#PROXY", "https://8.8.8.8/dns-query#PROXY"]'
+t "DNS: остальные сайты — через VPN" same "$(dns nameserver)" '["https://1.1.1.1/dns-query#WIRED", "https://8.8.8.8/dns-query#WIRED"]'
 t "DNS Яндекса нигде нет" not grep -nE '77\.88\.' server.sh "$T"/c-*
 cf_edges() { # адреса из двух половин: чужих адресов в проекте быть не должно
     local want a b
     while read -r want a b; do
-        if srv is_cf_ip "$a.$b"; then [[ $want == да ]]; else [[ $want == нет ]]; fi || { echo "ошибка: $a.$b, должно быть $want"; return 1; }
+        if is_cf_ip "$a.$b"; then [[ $want == да ]]; else [[ $want == нет ]]; fi || { echo "ошибка: $a.$b, должно быть $want"; return 1; }
     done <<'EOF'
 да 104.16 0.0
 да 104.23 255.255
@@ -171,7 +203,7 @@ cf_edges() { # адреса из двух половин: чужих адрес�
 нет abc def
 EOF
 }
-t "сети Cloudflare: границы" cf_edges
+t "сети Cloudflare: границы" srv cf_edges
 # Ответы DNS: порядок разный, есть повторы, CNAME и адрес самого сервера
 NET='log() { :; }; curl() { case "$*" in *1.1.1.1/dns-query*) echo "{\"Answer\":[{\"type\":5,\"data\":\"a.example.net.\"},{\"type\":1,\"data\":\"104.16.0.2\"},{\"type\":1,\"data\":\"104.16.0.1\"}]}";; *dns.google/resolve*) echo "{\"Answer\": [{\"type\": 1, \"data\": \"104.16.0.1\"}, {\"type\": 1, \"data\": \"192.0.2.10\"}]}";; esac; }
     dig() { case "$*" in *"NS vpn.example.com "*) ;; *"NS example.com "*) echo "ada.ns.cloudflare.com."; echo "ns1.example.net.";; *"A vpn.example.com @ada.ns.cloudflare.com."*) echo 104.16.0.3; echo ";; timed out";; esac; }'
@@ -179,7 +211,7 @@ refresh() { srv eval "$NET; $1; cf_refresh 2>/dev/null; st CF_IPS"; }
 t "ответы 1.1.1.1, dns.google и DNS зоны: без повторов, по порядку" same "$(srv eval "$NET; domain_ips vpn.example.com" | paste -sd ' ')" "104.16.0.1 104.16.0.2 104.16.0.3 192.0.2.10"
 t "адрес самого сервера в профиль не попадает" same "$(refresh :)" "104.16.0.1 104.16.0.2 104.16.0.3"
 t "DNS молчит: прежние адреса остаются" same "$(refresh 'curl() { return 7; }; dig() { return 9; }; ST[CF_IPS]="104.16.0.7 104.16.0.8"')" "104.16.0.7 104.16.0.8"
-t "облако выключили: остаётся только домен" same "$(refresh 'curl() { echo "{\"Answer\":[{\"data\":\"192.0.2.10\"}]}"; }; dig() { :; }; ST[CF_IPS]=104.16.0.7')" ""
+t "облако выключили: своих адресов у домена больше нет" same "$(refresh 'curl() { echo "{\"Answer\":[{\"data\":\"192.0.2.10\"}]}"; }; dig() { :; }; ST[CF_IPS]=104.16.0.7')" ""
 
 echo "Подписка"
 TOKEN=$(printf 'ab%.0s' {1..24}) # выдуманный: 48 знаков
@@ -207,25 +239,19 @@ t "токен не виден в списке процессов" same "$(sub 'c
 t "токен длинный и случайный" grep -q 'token=$(openssl rand -hex 24)' server.sh
 
 echo "Анимация и вид"
-art_ok() { # размер каждой строки, знаки, цвета, номера кадров
+art_ok() { # размер каждой строки, знаки, номера кадров
     awk '
         $1 == "size" { w = $2; h = $3; n = 0; sizes++; next }
-        left > 0 { left--; t = substr($0, 1, w); c = substr($0, w + 2)
-            if (length(t) != w || substr($0, w + 1, 1) != "|" || t ~ /[^ -~]/ || length(c) > w) { print "строка " NR; bad = 1 }
-            for (i = 1; i <= length(c); i++) { l = substr(c, i, 1); if (l != " " && !(l in pal)) { print "нет цвета " l ", строка " NR; bad = 1 } }
-            next }
-        $1 == "colors" { for (i = 2; i <= NF; i++) pal[substr($i, 1, 1)] = 1 }
+        left > 0 { left--; if (length($0) > w || /[^ -~]/) { print "строка " NR; bad = 1 } next }
         $1 == "order" { max = 0; for (i = 2; i <= NF; i++) if ($i > max) max = $i }
         $1 == "frame" { if ($2 != n) { print "кадр " $2; bad = 1 } n++; left = h; if (n > max) full++ }
         END { if (sizes != 2 || full != 2) { print "размеров " sizes ", полных " full; bad = 1 } exit bad }' success.txt
 }
-t "success.txt: кадры целые, цвета описаны" art_ok
+t "success.txt: кадры целые" art_ok
 t "маленький размер помещается в окно 80x24" awk '$1 == "size" && $2 < 80 && $3 < 24 { ok = 1 } END { exit !ok }' success.txt
-frames() { srv art_frames success.txt 22 "$1"; }
-t "кадров столько, сколько в файле" same "$(frames 256 | tr -cd '\001' | wc -c)" 5
-t "256 цветов" grep -q $'\e\[38;5;68m' <<<"$(frames 256)"
-t "8 цветов" grep -q $'\e\[94m' <<<"$(frames 8)"
-t "NO_COLOR: кадры без цвета" not grep -q $'\e\[[0-9;]*m' <<<"$(frames 0)"
+frames() { srv art_frames success.txt 22; }
+t "кадров столько, сколько в файле" same "$(frames | tr -cd '\001' | wc -c)" 5
+t "анимация чёрно-белая: кадры без цвета" not grep -q $'\e\[[0-9;]*m' <<<"$(frames)"
 t "без экрана анимации нет" same "$(srv eval 'HAS_TTY=1; celebrate' 2>&1)" ""
 t "без экрана вывод без управляющих знаков" not grep -q $'\e' <<<"$(srv eval 'log() { :; }; step a; ok b; warn c; bad d; err e; title f; note g; banner; run true' 2>&1)"
 

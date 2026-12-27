@@ -1,279 +1,277 @@
-# Анимация успеха WIRED VPN. В каждой строке кадра слева рисунок, после | цвет каждого символа.
+# Анимация успеха WIRED VPN: одна и та же картинка в двух размерах. order — порядок кадров, final — последний.
 size 53 22
-colors b=68/94 d=25/34 c=117/96 s=223/33 w=255/97 g=146/37 r=131/31 p=211/95 e=71/32 k=194/37
 order 0 0 0 1 2 3 4
 final 2
 frame 0
-                 '\  ;` ..^\  .\  ^ /`  ._`          |                 kk  kk kkkk  kk  k kk  kkk
-          .  ..\        `` `  `\        '`  /,.      |          k  kkk        kk k  kk        kk  kkk
-          ').-::                           ```       |          kkkkkk                           kkk
-       _                                    .;- .;_. |       k                                    kkk kkkk
-       ;                                    `   '`,  |       k                                    k   kkk
-       `-                 -^^o_                   _, |       kk                 bbbbb                   kk
-                         _.  `#                  ^P` |                         cb  bb                  kkk
-                   ______##(___.                    '|                   bcbbbbbbbbbbb                    k
-                `\V#############;_                   |                ccbbbbbbbbbbbbbbbb
-              .,(())b##(###P#######,                 |              ccccbbbbbcbbbbbbbbbbbb
-              `.d###%#))##P/)V%##V##.                |              ccbbbbbbssbbbsbbbbbbbbd
-               (####%(:)##(:)()#####:                |               bbbbbbbssbbessbebbbbbb
-              :/Y###(@@@V(::(@@"Y###`               .|              cbbbbbdeeebbssseeebbbbb               k
-                ^###/)@@)(::)@@@d#VV`               '|                bbbbseeessssseeebbbbd               k
-                 )#(/::::::::Y()##^`             -^  |                 bbdsssssssssssebbsg             kk
-                 `'%/^:::)((:::\#(o,              .  |                 cdbdsssssppsssbbdbd              k
-                  .#(;)bbY):)#(##)(`            -'`  |                  bbbppprsssrrrbbwwd            kkk
-                 ._#(/(&%(o_P\`#(888.                |                 wdbdppppggsrsdbbwwwg
-               ,8(/V)8\&&8/)\(`#)8888,               |               wwwddwwpppwwpspgbwwwwww
-             .8888_()8(&P):)&&\/)88888\.             |             wwwwwwwwwpppwspppwcwwwwwwww
-            .8888888/8)V%_&&&(8)8)888888;            |            wwwwwwwwgwppppppppwwwwwwwwwww
-           8888888/d(88()&&&)88(8-/888888;           |           wwwwwwwwddwwwpppppwwwwcgwwwwwww
+
+
+
+
+
+                            ##
+                              #
+                      -######-
+                _################\_
+               ####################\
+               |######  ### ########,
+              .#######  ##   # #####|
+               ##### @@@ #   @@@ ###|
+                \### @@@     @@@ ###/
+                '###            ##  `
+                  ###\  \_/   /####|
+                  |## '-.__.-' ##
+                  /##\      /  ##  ',
+               ,'` #  \    /   #    '\_
+             _/        \  /           ',
+            /`          \/             '\
+           /       ##                    |
 frame 1
-                 -\  ;/ ..-;  .,  ^ /`  ._`          |                 kk  kk kkkk  kk  k kk  kkk
-          .. ..\     `  `` `  `\        ''  ),.      |          kk kkk     k  kk k  kk        kk  kkk
-       .  '(..::                           ```       |       k  kkkkkk                           kkk
-       (                                    _;- .-,. |       k                                    kkk kkkk
-       (                   ^*V(,            `   '`,  |       k                   bbbbb            k   kkk
-       `-                __   "(                  `, |       kk                bb   bb                  kk
-                  ._;=ooo##(__/`                 ^Y` |                  cbbbbbbbbbbbbb                 kkk
-                .,)#############(;.                 `|                cccbbbbbbbbbbbbbbbb                 k
-               ;()(obbb/###(%######_                 |               bcbbbbbbbbbbbbbbbbbbb
-              ^\######):##P(\()#####.                |              ccbbbbbbssbbbscbbbbbbbd
-     ..        )###%#(:)#P):)/)#####(                |     ss        bbbbbbbsebbssscsbbbbbb
-    ::: ..._  .####b\@@@((::@@@@\###"         .      |    sss spww  cbbbbbbeeebssseeeebbbbb         g
-    ''\_)\888;// (##()@@Y:::)d@P(###`    ._..,:::`  .|    ssssppwwwwcb bbbseeeessssweeebbbd    wwpssssss  k
-      :)\)8888\8;_%(/::::::::::)(%//.._;88))\(::^-  "|      pppwwwwwwwwcbbssssssssssssbbdcwgwwwwppssssss  k
-      ^)))8888888(Vb)(::::::::)^(b;()88888\(()# `-^  |      pppwwwwwwwwwdbeessssssssssbbwwwwwwwwppprr skk
-         88888888()#()\%b(::d#((#(88888888((()#   .  |         wwwwwwwwwbbdpsrrsssrrpbbwwwwwwwwwwsprr   k
-         `"888888))#b)/&(()\P/)##88(8888888,"`` -"`  |         wwwwwwwwgbbdpsppswsppdbbwwwwwwwwwwwppp kkk
-            '\8888/\V`)((8")/.)#)()888888/"`         |            wwwwwwgddgpppwwppgbbwgwwwwwwwwww
-                `)\()\)b/(;)V\()8(/""``              |                wdwddwppswpppgbwwwwwwww
-                )\%(8((YbdP())88()bV`                |                ddddwwwpppppwwwwwdddd
-               _)\b)88(&&&&(8888(##%;                |               ddddwwwwpppppwwwwdbbdd
-              .)\)(888(&&&&&)888/#%")                |              pdsddwwwwpppppwwwwwbbdg
+
+
+
+
+                            ###
+                           .  ##
+                   ##########-#,
+                ,#################.
+               ####################\
+              ########  ###  #######|
+              .######   ##     ######
+        _,___ |##### @@@     @@@ ###|
+       /    `'`# ### @@@     @@@ ###|   .____/--,
+      |           ##            ####\,,/`      _/
+      \_          ##\   ---    /##             |
+        '_        ###'-.____.-'###            _`
+         '\_      ###\      / ###          _-/'
+           '\,_.   ## \    /  ##        _,/`
+               `   ##  \  /   #     /''`
+               _####    \/       ###,
+               /###             ####|
+              -   #              ###'
 frame 2
-                                                     |
-                                                     |
-                                                     |
-                              .._.                   |                              bbbb
-                               .##.                  |                               bbbb
-                    '\_(_._.   .##                   |                    cbbbbbbb   bbb
-         `      ,_;ood######);_;"`                   |         k      cbbbbbbbbbbbbbbbbb
-     ...        .,)V#############(_                  |     sss        gggcbbbbbbbbbbbbbbb
-     .\:..    ,;)(obo#b(d##()%#####_                 |     sssss    cbbbbbbbbbbbbbcbbbbbbb
-     :::)()_.;#######P))##(::)V###d#,      .;_:.:.   |     sssspspcbbbbbbbbbsbbbssscbbbbbbb      sprssss
-       \((/())(d####)::V()::::)(%###P   _(;(d(:::`   |       ppppgcwwbbbbbssscbsssssccbbbbb   wwsppsssss
-       '\(8888\)##%%)@@@::::\@@@/)###..888()/b(^-    |       sspwwwwwbbbbdeeeessssseeeebbbbdwwwwppppsss
-         888888/#(\%)(@@:::::@@@)Vb/)\8888)()(%(     |         wwwwwwcbbddsseessssseeesbbdbwwwwwwppppr
-          "8888(\()%(::::::::)(:)Vb/8888888()"       |          wwwwwwgwdbsssssssssssssbbwwwwwwwwwpp
-            \888(dbP((::)&V:::://d#(8888888/`        |            wwwwwbdbwssssppsssssebbbwwwwwwwww
-             `\(d%%)((\#b(\)ddY)()##(888/"`          |             wwwbddwwpsrrssrrrrpwdbbwwwwwww
-               `V(\88)\&()\P()\8(')#b8"`             |               ddwdwwppprgprsswwwdbbbwww
-       .        "_/)8)bV(\")(888/;8)(,               |       k        ddwwwsppwssspwwwwwwcdd
-               .)%%/()&(_)d&(8888())%b;.             |               dddddwpppsppppwwwwwdddddd
-             ._((V(8)&&&&&()8888(d##b\"),            |             ddddddwpppppppwwwwwdbbbbsddd
-            ./)\))8)&YV&&(88888/%####(:/)(.          |            ddssdwwpppppppwwwwwwdbbbbdssddg
-           -::/%(88(88(&&8888888)%####(::/;          |           dsssdwwwwwwwppwwwwwwwddbbbbsssdd
+
+
+
+                                #
+                               .##
+                    _###.      _##
+                 ################_
+                 `################.
+      ,-,_    .#####################_
+     -_  `'\-######### ###   #######\      _,-,_
+      '\      ######   ##     #######. _,-'     |
+       '\      ##### @@@     @@@ ####\,'        |
+        ',     ##### @@@     @@@ ####          _`
+         '\_      ##             ##          /'`
+           '\_   ###\   \_/     /###       _/
+             ',.###  '-._____.-' ###    _/'
+               \##   \      /     ###_/'
+                #     \    /       ###_
+               ,###    \  /       #####,
+             ,#####     \/      ########\_
+           _/`  #               ######  ##_
+           |   #                ######
 frame 3
-                                                     |
-                                                     |
-                           .                         |                           k
-                               ._          .         |                               bb          k
-                               .#.                   |                               bbb
-                               )#`                   |                               bbb
-         `              ,_.  .\Y`                    |         k              bbb  bbbb
-                .__'\o((#####((__                    |                cbbcbbbbbbbbbbbbb
-              `^^YP##############(_                  |              ccbbbbbbbbbbbbbbbbbbb
-             ._;()(()#(###()#######_              .  |             ccgggcbbbbbbbbbbbbbbbbb              k
-           -=V#######%###(::(%####%#;                |           cbbbbbbbbbbbbbssssbbbbbbbb
-             ._(##%#((#P):::::)%##%##,               |             bbbbbbbsebbssssssbbbbbbbd
-             ^""###(/@((::::/\//V#%dP(               |             bbbbbbbseesssssssssbbbbbb
-              .)#Y*b(@@@::::@@@@^#PV^                |              bbbbddseeesssseeeeebbbb
-         .___. `  )b(:Y(:::::@@:\#((-                |         wwwww d  ddssesssssseesebbdd
-  .:.:(/\888888;_(%b(^::::::::)(^##);___;88\.        |  sssspprwwwwwwwcbbbwsssssssssssdbbwwwwwwwwww
-  '^:\)()888888\dbY)8)>)b(\(d%b(/V##)88888/\\;..:..  |  ssssppswwwwwwwbddwwwsrrsssrrppwdbbwwwwwwwsppsssss
-     :"\(88888/()(()8(\)&(/(Y\(88/VY#(8888())(:::--  |     pssrwwwwwwdwwwwwwpppwgppppwwddbbwwwwwppppsssss
-     :` '^^^^\\"888(\(d(").\)(8888,8(Y8888)))##(`'   |     ss wwwwwwwgwwwwwwppswssrpwwwwgwwbwwwwppprrrss
-     `''>'''''''^)((/(&&(_)&&(88)())(_^^^^'""Y*`     |     sssssssssssgdddwwpprpppppwwwwwwwdwwwwwppppr
-               .)V#P))&&&&&()888\b#(/b;              |               dddbbpppppppwwwwwdbbbdbd
-            ..;(")())()&&&&)8888/%#b\/)_             |            pdddgdwwwppppppwwwwwwbbbssbd
+
+
+
+
+                                #
+                               ##
+                           _._##
+                   /############.
+                ,#################,
+                  ######## ########\
+            #############    #######\
+             '######  ##       ######\
+              -#####            ######
+               ##### @@@     @@@ ###|
+         _,,,__  \## @@@     @@@ ###|
+  ,-.,-/'     `''###\   ---     /### \--/''\_
+  |,_           ###  '-._____.-' ###        '\--,
+     \         #     \      /    ####           ./
+     /                \    /         #         _/
+     '---------\ ###   \  /           ,-.....--`
+              _/####    \/      ######\
+                 ##              ###  #|
 frame 4
-                  .   .   _       , ..               |                  k   k   k       k kk
-                  ^  <( ..".  .(   .`  .=`           |                  k  kk kkkk  kk   kk  kkk
-              ..-              `           />        |              kkk              k           kk
-       ._  `> "``              .                     |       kk  kk kkk              b
-       ((                      )(          .^^ __.   |       kk                      bb          kkk kkk
-       `\                     .#(              ``-   |       kk                     bbb              kkk
-                             .#"                .=;  |                             bbb                kkk
-                 ._..  _#____/`                    ..|                 ccbd  bbbbbbbb                    kk
-              .___)###o########o__                  _|              ccbbbbbbbbbbbbbbbbbb                  k
-               `,)V#######%#######b.                `|               ggcbbbbbbbbbbbbbbbbbc                k
-           :<;(()()(d####(:)%####P#b.               :|           cccbbbcbbbbbbbsssbbbbbbbbd               k
-             `")####P##P(::::)######(.              :|             cbbbbbbbbbbsssssbbbbbbbbd              k
-            .<YV####)dP\::::::)(##b%P^              _|            ccbbbbbbsbbssssssssbbbdbbb              k
-              ._###((@@@::::_@@_)###(              ^ |              ccbbbdseeessssseeecbbbb              k
-              ""``\%/@@@::::)@@()#((,           ..   |              cbccdbgeeessssseesebbbd           kk
-                 .)#\::::::::)::\#b%(                |                 cbbssssssssssssdbbdb
-               ._d%P8(/\()::()d(/##((         .<'    |               cbbbbwwsssssssrrpdbbbd         kkk
-          _888\dPY)888)/%(\/%V\(8)%#b_;;;_,          |          wwwwwbbdwwwwpsrsgsrpppwdbbbgwwwww
-      ..,/8888((888()8\())/)(_(888/\)V)8888.         |      psswwwwwcdwwwwwwsppwwppsrwwwwgwbwwwwws
-      '\(/)888888888/()&(":_o&))88888888)":          |      psppwwwwwwwwwwgwpprwspppwwwwwwwwwwwss
-      .()\)888^"\(bV(((&&b&&V(88(()/8888.)`          |      rrpswwwwwwdbddgwspppppppwwwdwwwwwwspp
-       `"^""` _)("#b()(&&&&&88888)#(/(88;)           |       pppwws ddddbbwpppppppwwwwwbbgdwwwsp
+
+
+
+
+                                #
+                              .##
+                              ##
+                     __###- -#,
+                #################.
+              _  ##################,
+            #############   ########,
+              ,#########     ########.
+              ###### ##        ######.
+              .##### @@@    @@@ #####
+                 \## @@@    @@@ ####|
+                 ,##            #####
+            ___,####\    \_/    /###\
+         _/'`  ###   '-._____.-' ####'\---,
+       _,'            \      /      ##    '.
+      .'               \    /             |
+       \.    _,_ ####   \  /     #       ./
+        '---'` `####     \/      ##      \`
 size 72 30
-colors b=68/94 d=25/34 c=117/96 s=223/33 w=255/97 g=146/37 r=131/31 p=211/95 e=71/32 k=194/37
 order 0 0 0 1 2 3 4
 final 2
 frame 0
-                        /`  ./`  ../Y:   .(.  >` )/    .,"              |                        kk  kkk  kkkkk   kkk  kk kk    kkk
-                    :.      '"`  :` .`   ./`     `    ./"`  _ .         |                    kk      kkk  kk kk   kkk     k    kkkk  k k
-              ;_  :.,:                    ''               \";"         |              kk  kkkk                    kk               kkkk
-         .    `V: ^;`.                                                  |         k    kkk kkkk
-         )                                                   .,-  ., ,  |         k                                                   kkk  kk k
-         ^:                                                ./^   .)~*`  |         kk                                                kkk   kkkkk
-         :;                           .                            ./   |         kk                           b                            kk
-          `\                       :^*Y##_                          ._  |          kk                       bbbbbbb                          kk
-                                        "#`                       ./%/  |                                        bbb                       kkkk
-                                 .();    *`                         "  ,|                                 bbbb    bb                         k  k
-                         .____(()b####o=___                             |                         bbcbbbbbbbbbbbbbbd
-                      `^VP#################);_                          |                      ccbbbbbbbbbbbbbbbbbbbbbb
-                     ._(((((%##)V#############b_                        |                     bccccccbbbbbbbbbbbbbbbbbbbb
-                   ./^))######P))####(##########_                       |                   ccccbbbbbbbbscbbbbgbbbbbbbbbbb
-                     )#####b##):)###(:(#)V###(###`                      |                     cbbbbbbbbssebbbbsebgbbbbcbbbd
-                    >######%#(::@##V(:)%(Y#######;                      |                    cbbbbbbbbbssebbbgssbsebbbbbbbd
-                   .)######P/^<\@##|:::*^)Y######/                      |                   ccbbbbbbdbgeeebbgsssessbbbbbbbb
-                   ." )####"(@@@@)(::::@@@@_)(###`                    .;|                   cc cbbbbdeeeeecbsssseeeedbbbbbd                    kk
-                      ^%###(:@@@()(::::)@@@)##VVV`                    ``|                      bbbbbwseeeseessssweeebbbdbbd                    kk
-                       \##b/:::::::::::@V(()##)-`                 .,>.  |                       cbbdsssssssssssseeescbbsgd                 kkkk
-                       :")b/:::::::(::::::|)#((,                        |                       cbdddsssssssssssssssbbbsb
-                         )#(,^::::)YV)::(/\##YVb`                 .__   |                         bbbdsssssspppssssbbbdbbd                 kkk
-                         )##`/)&##P((:)##\(#b88(                 --`    |                         bbbdppprrpsssrrrrbbbwww                 kkk
-                        .)#%()(&&#\/\"#P(`)#(888\.                      |                        gbbbgpppprsgssrrsdbbwwwwwg
-                      .//)#(8^)&&b((/((\(.d#8888(;                      |                      wwwdbdwpppppwwgppspdbbwwwwww
-                    ./88_^Y)8(\&&&88`))d(`)b8888888.                    |                    wwwwwddwwwppppwwsssppgbbwwwwwwww
-                  .;888((_((8((%&P8^:(%&(\/(88888888;.                  |                  wwwwwwwwwgwwppppwwsspppwcbwwwwwwwwww
-                 _888888888(8(&&%("_&&&&(()_(888888888_.                |                 wwwwwwwwwwwwwppppsppppppwwwwwwwwwwwwwwg
-               ._888888888__)88()V%&&())88(88"()8888888;                |               wwwwwwwwwwwwdwwwwppppppwwwwgwwgwgwwwwwwww
-               8888888888\%()888(&&&&&()888)8:("88888888;               |               wwwwwwwwwwddbwwwwpppppppwwwwgwcdgwwwwwwwww
+
+
+
+
+
+
+
+                                     ####
+                                        -#
+                                _,###_
+                           -#############-
+                      .######################\_
+                     ,#########################\_
+                    ########### ################\
+                    .#########   #### ###########,
+                    ##########   ###   #  #######|
+                   .####### @@@@ ##    @@@@ ######
+                     \##### @@@@ ##    @@@@ #####|
+                      \####  @@         @@  #####/
+                      '####                ###  \`
+                       `####\    \__/     /####
+                        '### '-._______.-' #####|
+                         ###  \        /  ###   |
+                         ###   \      /   ##    \_
+                     .,-/###    \    /    ##     \_
+                    ,'   ##      \  /     ##      '\
+                  _/              \/       #        \_
+                 ,`                                  '\
+               _/          #                           \
+               |          ##                            |
 frame 1
-                        P|  _/(  ..\/,    ;.  >` )*    ,,"            ' |                        kk  kkk  kkkkk    kk  kk kk    kkk            k
-                    \.      ^"`  \` .`   .b_    ``    ./\`  ;..         |                    kk      kkk  kk kk   kkk    kk    kkkk  kkk
-              \_  :.,<                    "`               :/;`         |              kk  kkkk                    kk               kkkk
-         .    'b: '/".                                     `            |         k    kkk kkkk                                     k
-         ).                                                  _,>  .,.,  |         kk                                                  kkk  kkkk
-         );                          ____.                 ./*   .(~*`  |         kk                          bbbbb                 kkk   kkkkk
-         ^;                           `"Y#(                        ./`  |         kk                           bbbbb                        kkk
-          "<                     .__.    )#                         ._  |          kk                     bbbb    bb                         kk
-                         .,_____;)###__../"                       .=((  |                         ccccbbbbbbbbbdcbbb                       kkkk
-                        ")###############o=_..                      `  .|                        cbbbbbbbbbbbbbbbbbbccb                      k  k
-                      __()d###################_                         |                      ccgcbbbbbbbbbbbbbbbbbbbbb
-                    .(())()bdbb)Y####(d##P#####(.                       |                    cbccbbbbbbbcbbbbbcbbbbbbbbbbd
-                   ,)))#######(:\###(()%P#######(                       |                   cbbbbbbbbbbbsbbbbbsgbbbbbbbbbb
-                  ```)#####%#P(:)##V(:;V()#######,                      |                  cccbbbbbbbbbsscbbbsssbgcbbbbbbbd
-       ..           _#####b#P):((#P(:::@\/V######(                      |       ss           cbbbbbbbbgssebbssssessbbbbbbbb
-     .:::. .   .   .)#####b(@@@@@Y(:::)@@@@"V####(             .        |     sssss s   w   cbbbbbbbbeeeeebssssseeeebbbbbbd             g
-     .:::::)(\/88_..d(`####()(@@@)\::::@@@@()####/            .:....    |     sssssspppwwwwwcbbbbbbbbweeeeessssseeeeecbbbbd            sssssg
-      '`'))/")88888/"` \%#P):@@@:)::::)@(@()b#%#V`    .__;,.;(::::--   )|      sssppppwwwwwwwgd dbbbgseeesssssssewesebbbbbd    gwwwpssrssssss   k
-        .(&\/888888888;_)#%|:::::::::::::::@V%))`..._/888(&()(:::^^-  ` |        rppspwwwwwwwwwwwcbbssssssssssssssssebbgdcgwgwwwwwwppspssssss  k
-        .(&\)88888888888)%b/@:::::::::::::/)##\;(()888888\)^/(#( `.,>-  |        rpppswwwwwwwwwwwcdddessssssssssssssbbbwwwwwwwwwwwwppsrrr skkkk
-         `"")88888888888*b#()()((/::::\)db_d#(88)88888888)b/("##        |         sppwwwwwwwwwwwwcbbdwserrssssssrrpdbbcwwwwwwwwwwwwpsprrr
-            \88888888888/##()(;)%#:\::##b")##(888888888888^)b)#(  .__   |            wwwwwwwwwwwwcbbdgpsprrssssrrppdbbwwwwwwwwwwwwwpspprr  kkk
-             `"8888888()(%#b(&/)&((())V)`%d#P88((888888888\````  ~=`    |             wwwwwwwwwwggbbbgpspppsgwppppdbbbwwwgwwwwwwwwwwsppp  kkk
-                "8888888(^V%(^(()(88^)\`.)##)(o)8888888888"`            |                wwwwwwwwgbdbdpppprwwspssgbbbwwgwwwwwwwwwwwww
-                  `"^^\88(;%\.&((\8^<((_(d#)()888888/^^"`               |                  wwwwwwwwddcgpppswwprrggbbwwgwwwwwwwwwww
-                      ./())_/((%b_(;b&&\)(888//\_                       |                      dddwcgdwpprpwrppppcbwwwwwdd
-                      )\)b(8\/()Vb)&VY")8888\Vb%(.                      |                      dddddwwwwpprpppprwwwwwgddddd
-                     :(/)%)8888)&&&&()88888()##%b;                      |                     ddgddwwwwwppppppwwwwwwwdbbdbd
-                    :)/\dV8888\&&&&&&(88888()##b%(                      |                    pdsdbdwwwwspppppppwwwwwwbbbddd
-                   ..(::V(8888(&&&Y&&&)88)88\##(`(`                     |                   pddsdddwwwwwpppppppwwwwwwdbbdgdg
+
+
+
+
+
+                                      ##
+                                       -###
+                                         ##
+                          .###########- ,#_
+                        ####################-
+                     _-########################,
+                    .###########################,
+                   ############  ####  ##########,
+                    \#########  ####   ##########|
+                    #########   ###       ########.
+           ___     .####### @@@@ #     @@@@ ######
+          /` ``''\_/## #### @@@@       @@@@ #####|            _,,_
+         /             ####  @@         @@  #####|    _,-----'   '.
+        \`              ###                 #####\_,/'          _/
+        \_              ####\    ----     /####                .'
+         '\\_           #### '-._______.-' ###                 .`
+            \           ####  \        /  ###                  ,`
+             '\_         ###   \      /  ####              /-''`
+               '\_        ###   \    /   ###             _/
+                  '\-,_   ###    \  /   ###       __,,-/'`
+                      |#####      \/    ##    ##-'
+                     _#####                 #####,
+                    _'# ##                  #####|
+                    |#  ##                  ######,
+                        #                    ### #/
 frame 2
-                                                                        |
-                                                                        |
-                                                      .                 |                                                      k
-                                                      `                 |                                                      k
-                      -                  .___             .             |                      k                  bbbb             k
-                                          `##_.                         |                                          bbbbb
-                                           )##^                         |                                           bbbb
-                           `^)()\..,_      )##`                         |                           ccbbbbbbcb      bbbb
-            -         .._____)###()##)_.,-.)"                  '        |            k         ccccbbbbbbbbbbbbbbbbbbb                  k
-                     '^*YVP###############();.                          |                     bcbbbbbbbbbbbbbbbbbbbbbbb
-       ....           _;o)V###################_,                        |       ssss           gggcbbbbbbbbbbbbbbbbbbbbbb
-       :^,:..      ._()()(b(dbbo(b##b()Y#######).                       |       ssssss      ccbcbbbbbbbbbbbbbbgcbbbbbbbbbb
-       '::::;;/.  _)######%###(/d###)::/V%####%#b.          .... ..     |       sssssppss  cbbbbbbbbbbbbgbbbbwsscbbbbbbbbbd          prss ss
-       `^:\&(V(),/dVY####%##)(:_##P)::::)(#######(.     ..,\%(:,::..    |       sssspprppgcbbbbbbbbbbbsscbbbssssscbbbbbbbbbd     sspsprssssss
-          ))()(())8((#####b(:::@Y(:::::::(()###%#b`   _8(|))d(::::`.    |          ppsppwcwwwcbbbbbbssssebgssssssscccbbbbbbd   wwwppsppssssss
-         .\())88888/)####%%)@@@@@::::::@@@@(/V#%##, ./888)/()&(:/:.     |         psspwwwwwwwcbbbbbdweeeeesssssseeeesebbdbbd wwwwwpspppsssss
-           `)888888)(V##)%%))@@@@::::::@@@@(@)#%P#(_88888)b)()%#(       |           swwwwwwwwwbbbdddwseeeesssssseeeewebbddbbwwwwwwpppppprr
-            '88888888\V(()b(:)@@:::::::@@@@:(V#(`/"8888888)b)b)Y*       |            wwwwwwwwwcbwwdddsseessssssseeeesebbdgwgwwwwwwwppppppr
-             `"888888;\()d#(::::::::::::::::@)#(88888888888)V"          |             wwwwwwwwwgwdbbdssssssssssssssssebbbwwwwwwwwwwwpps
-                \88888(d%%b):::::)&&(::::::\"d##(88888888888"           |                wwwwwwwbdbbwsssssspppsssssssebbbbwwwwwwwwwwww
-                 `\88()#bV(8)(()(()(:::))((V/%###)8888888/"             |                 wwwwwdbddwwrssrsppsssssrrpeddbbbwwwwwwwwww
-                   '\)%b%(88)))%#P//\##%Y)(8>%###(8888/"                |                   wwdbbddwwpssrrrsssrrrrprwwdbbbbwwwwww
-                     "%(/)88((\&%()\)P")/\88(`(V#b8^"                   |                     ddddwwwwpsppsgsppsspwwwwdgbbbwww
-                     `%`\))8()()&)//\()()888`:8()V_                     |                     ddggwwwwrpppwwssssrwwwwwwwwcbd
-         :`           ,(b((8\&%("/^>)d)88888_88/)%b_                    |         kk           ddddgwsppprwgspppwwwwwgwwwddbd
-                    .;%%%%_8(&&&(_)%&&(8(888/\)%b%%%%.                  |                    dddddddwsppppppppppwwwwwwwdddddddd
-                   _%(\)V)8(&&&&&&&(()88888(_d###b/"*V_                 |                   ddddddwwppppppppppwwwwwwwdbbbbbcsddd
-                 .;()"(V)8(&&&&&&&&8888888()d#####(::/Y(_               |                 pddsgddwwwppppppppwwwwwwwwddbbbbbdsssddg
-                ./\:\)(88()V())&&&(88888888/%######(:::"%.              |                ddsssddwwwppwwppppwwwwwwwwwddbbbbbbdsssddg
-               :_:::)%88888888(&&(888888888\d%######(:::/(.             |               ddsssddwwwwwwwwwpppwwwwwwwwwwddbbbbbbssssddg
+
+
+
+
+
+                                           ###
+                                           ###,
+                            _####,   .     ###
+                         -################/#,
+                       ######################,
+                     _,' ######################
+        ,.,_       .############################\
+       \`   '-\_ _/############ ####    #########\           _
+        \,.     '############   ###     ##########.      _//```'-,
+          |         #######     #        #########,  .,-/`       \`
+          '_        ####### @@@@       @@@@  #####| _/           |
+           ',        ###### @@@@       @@@@  ######'`            |
+            \_       ### ##  @@         @@   ###               _,`
+             '\_        ####                 ###             ,'
+               '\      ####\     \__/       /####          _/
+                 \,   ##### '-.__________.-' ####       ._/`
+                   \,#####    \        /     #####   _,/'
+                     \###      \      /       #### ,/`
+                     \#         \    /          ###_
+                     _####       \  /           ####_
+                    ,#####        \/          #######\
+                  _/#####                   ####### ###_
+                _/`#  ##                   ########   ##\
+               _/    ##                    #########    #\
+               |     #                      ########
 frame 3
-                                                                        |
-                                                                        |
-                                                      .                 |                                                      k
-                                     .   -                              |                                     k   k
-                      -                   ..              ,             |                      k                   bb              k
-                                          `#(                           |                                          bbb
-                                           ##.                          |                                           bbb
-                                          _##`                          |                                          bbbb
-            -                   ._       ,##`                  '        |            k                   bb       bbbb                  k
-                          ._....))(<,___^/"                             |                          cbcddbbbbbbbbbbbb
-                     ._____)d#############);_                           |                     ccbbbbbbbbbbbbbbbbbbbbbb
-                   `"^*YV####################(,                         |                   kccbbbbbbbbbbbbbbbbbbbbbbbbd
-                    .,<o)YVV##%#####V##########_                        |                    gggggbbbbbbbbbbbbbbbbbbbbbbb
-                .__(()()(obdV######):/##########(.                      |                cbbbbbbbbbbbbbbbbbbwssbbbbbbbbbbbd
-               `^YV%########PV####):::)Y######b##(                      |               cbbbbbbbbbbbbbbbbbbsssssbbbbbbbbbbd
-                   ./V###%#V))##(:::::::))####%###;                     |                   dbbbbbbbbsbbbbssssssssbbbbbbbbbd
-                 .)d#b####P):@V):::::::::)))###%###_                    |                 cbbbbbbbbbssebgsssssssssssebbbdbbbb
-                     )###%((\@@@::::::(@@@_/)##b#Y"`                    |                     bbbbbdseeeessssssseeeeeebbbbbdb
-                   ._#bY()b(:@@@(:::::)@@@@()#P*#"                      |                   cbbbbbddgseeessssssseeeeedbbbbb
-                    ``  `)%(:@@@:::::::@@@\\)#()(.                      |                    cd  ddddseeessssssseeessdbbddd
-    .  ._:_._88888;__...)##P:::::::::::::::/)##bV`    .____.            |    s  spssrwwwwwwwwwggbbbbdssssssssssssssssdbbddg    gwwwww
-  .:::,')/(\(888888888(#%%P)("/:::::::::)));)###)88;_/88888).           |  ssssssppprwwwwwwwwwwcbdddwwssssssssssssrppdbbbwwwwwwwwwwwww
-  `'^::\))/")8888888/)db%(888)>)##("\)##%V&(/V###)8888888)`;\):..:..-   |  ssssssppspswwwwwwwwdbbddwwwpsrrrpssprrrppwddbbbwwwwwwwwwgsppsssssss
-       :/)\(88888888\bY()8888;("&%)o/d%((/)8()d%##(888888)(d)V:::::.,.  |       pspsrwwwwwwwwbdddgwwwwwpsppsggrppppwwwddbbbbwwwwwwpspppsssssssw
-       .:'`\8888888(/(8888()8(\;)(8/\Y"\\)888("\()#(88888)/&)b(()::.    |       sssswwwwwwwwwgdwwwwwwwwpsppwwppsspwwwwwdcwbbwwwwwwpppprrsssss
-      .:`.  """"``^^>'(8888"8)&%(:8:"))%(88888\)88")88888^\%)%##(  `    |      ssss  wwwwwggwwgwwwwwgwspppswgsprppwwwwwwwwwgwwwwwwpsrprrrr  s
-      ```^^\^^^^^^^^^^^)(((_8)&&%__)d&&&)8)8()())(_^^^\88/`""YY*`       |      ssssssssssssssssgdddddwsppprspppppwwwwwwwwwwdwwwwwwwppppppp
-                      _b%#b/(()&&&&&&VY)888/;d%b\)%(.                   |                      dbbbdgwppppppppppwwwwwddbdgdbdg
-                    .((\%V()&&&&&&&&(888888()###(\"%(                   |                    ddddbdgppppppppppwwwwwwwdbbbdsdbd
-                 ,./(/')P)8()()&&&&&(8888888_%##b):^b;.                 |                 pdddssddwwwwwwppppppwwwwwwwdbbbbssdbdg
+
+
+
+
+
+                                           ##
+                                          .##
+                                          ###
+                                         /##'
+                               ,####-  -##/
+                          /#################.
+                     #########################,
+                    _/'  #######################_
+                 .#################   ###########,
+                 #################      ##########.
+                   |######## ####        #########\
+                  #########   #            ########\
+                    '###### @@@@       @@@@ ######/
+                    ####### @@@@       @@@@ #####|
+               _      ` \##  @@         @@  #####|
+         __,/'```''-,__,####                #####',   __,,,_
+   /''\-'`            #####\     ----      /####   '''     ',
+   \,_               #####  '-._________.-' #####           ''''-\_
+      `\            ####      \        /     ######               '.
+       |                       \      /       ## ##              _/
+      \`                        \    /                          _`
+       \-------------, ####      \  /               ,.,,,,,_,.--'
+                     /#####       \/        ########,
+                   _/#####                  #####  ##,
+                  .##  ##                    ####   #|
 frame 4
-                                    ,         ,   .                     |                                    k         k   k
-                        .)  ._)    \*    .,   " .-`   ._-               |                        kk  kkk    kk    kk   k kkk   kkk
-                     .  `   `"`  .-  `   '%/    "     /)`  ,            |                     k  k   kkk  kk  k   kkk    k     kkk  k
-                   . "`                                   )(/           |                   k kk                                   kkk
-          .     \, *`-                                                  |          k     kk kkk
-         .))                              ._.              .__          |         kkk                              bbb              kkk
-         ^8P                              .#(              "``  )\>     |         kkk                              bbb              kkk  kkk
-          `\                             .##\                   ``,.    |          kk                             bbbb                   kkkk
-                                        .##"                      ___   |                                        bbbb                      kkk
-                                ._.     #Y`                       "*"   |                                bbb     bbb                       kkk
-                       '>__..  ;d#);(;;;__.                          .^ |                       ccbbcd  bbbbbbbbbbbb                          kk
-                   ..____)####b###########b;_.                         .|                   cccbbbbbbbbbbbbbbbbbbbbbbbd                         k
-                   `""")P#####################(.                      ."|                   ccbbbbbbbbbbbbbbbbbbbbbbbbbbd                      kk
-                ....,<()))YV#V#####()##########(,                      .|                ccggggggccbbbbbbbbbbbbbbbbbbbbbbd                      k
-               `\)((((())#bP######)::)V######(###-                     `|               cccbbbbbcbbbbbbbbbbsssgbbbbbbbbbbbd                     k
-                  "**%##########P\:::::(%########(.                    <|                  cbbbbbbbbbbbbbbssssssgbbbbbbbbbdd                    k
-                 .__ob###%#()##(:::::::::)####b%##b,                    |                 dcbbbbbbbbbcbbbsssssssssgbbbbdbbbbd
-                 `"""\####P:@V(::::::::::)))###b#(``                  ,-|                 ccbbbbbbbbsebbsssssssssssscbbbdbbdc                  kk
-                   ._)####((\@@@::::::(@@@;;)####(                   "` |                   ccbbbbbdeeeeessssssseeeeedbbbbb                   kk
-                  `^^^"`""b()@@@::::::)@@@()d#P")"                _.    |                  kcbccdcdbgseeessssssseeeeedbbcbd                kk
-                        .)#(:@@@:::::::@@@:@%#bVV|                `     |                        ddbdseeessssssseeesedbbddd                k
-                       .(##(/:::::::::::::)`)##b%(                      |                       cbbbdssssssssssssssssdbbddc
-                     .;#%%P88\/\)_):::()ob(()###()             ./"      |                     cbbdbdwwrssssssssssrrppdbbbwd             kkk
-              _;888/;##P()888((\d#P(\)d%&()(/)###(______.               |              wwwwwwcbbddwwwwwpsrrrgssrrpppwwdbbbbggwwwww
-             /88888/VV)()8()88/\)d(())&Y\()88("VPVb(888888.             |             wwwwwwcbdwwwwwwwwrsppswgpppspwwwwgdbbbbwwwwwww
-         ;.(<)88888(")8888())8)b(()8`(\_))88888()()()88888\             |         psspwwwwwwwdwwwwwwgwwsppswwspssrwwwwwwwwwwgwwwwwws
-        .^/&;(88888888888888/()&%()`__od&))88888888\888/";'             |        ppspspwwwwwwwwwwwwwwgwsprswgsspppwwwwwwwwwwwwwwwsss
-         .\)/)888888()/(()((/8(Y&b()d&&&(88)\)88888888/.):              |         pspspwwwwwwwwwwddddwwsppppppppppwwwgwwwwwwwwwgspp
-         )/)\)8888"  .(%%bb))()&&&&&&))88888/%b(`\8888`\&               |         rrpspwwwws  ddbbbbgppppppppppwwwwwwgbbdgwwwwwgpp
-         `''"````. _)(\^)#V())(V&&&(&&888888()#b("()88_))               |         pprppsssp dddsgdbbwwpppppppppwwwwwwwbbbgddwwwgsp
+
+
+
+
+
+                                           #
+                                          ,##
+                                         ,##
+                                        .##/
+                                        ##
+                        #     _##########-
+                       -####################-
+                     \#########################.
+                  _,/' #########################.
+                ##################    ###########,
+                 ` \#############       ##########,
+                   #############         ##########
+                    \######  ##            #######/
+                    /###### @@@@       @@@@ ######
+                    ##- ,## @@@@       @@@@ ######
+                        |##  @@         @@  ######
+                       ,####                ######
+                    _,#####\      \__/     /######_
+              ,/''''#####   '-._________.-'  #####'-...,__
+            _/     ###         \        /     ######     ',
+          _/'                   \      /          ##      |
+         |                       \    /                  \`
+         ',         _   ####      \  /                   |
+          \_     _/'_`######       \/        ###        .`
+           ''''''  .`#  ###                  ###        \`
