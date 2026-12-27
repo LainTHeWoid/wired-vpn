@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.1 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.2 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.1"
+readonly WV_VERSION="0.2.2"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -44,6 +44,7 @@ readonly XRAY_WANTS=/etc/systemd/system/multi-user.target.wants/wired-xray.servi
 readonly NGX=/etc/nginx/conf.d/wired-vpn.conf
 readonly ACME_ROOT=/var/www/wired-vpn-acme
 readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/clash.yaml и vless.txt
+readonly SITE_ROOT=/var/www/wired-site # сайт-заглушка: $SITE_ROOT/<домен>/index.html и ещё три файла
 # Сети Cloudflare, https://www.cloudflare.com/ips-v4
 readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
 # Общие адреса Cloudflare из разных сетей: любой домен с оранжевым облаком открывается через каждый из них
@@ -66,7 +67,7 @@ readonly TRACE_URL="${WIRED_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}
 
 # ---------- параметры командной строки ----------
 YES=0
-O_DOMAIN="" O_EMAIL="" O_CERT="" O_DECOY="" O_XRAY_PORT=""
+O_DOMAIN="" O_EMAIL="" O_CERT="" O_SITE="" O_DECOY="" O_XRAY_PORT=""
 O_EXIT="" O_PORT="" O_SERVER_IP="" O_ENTRY_IP="" O_EXIT_IP="" O_EXIT_GW=""
 O_REPLACE_MITA=0 O_WARP_TOS=0 O_NET_OK=0 O_ROTATE=0 O_PURGE=0
 HAS_TTY=0   # есть ли кому отвечать на вопросы
@@ -344,6 +345,7 @@ is_ipv4() {
 }
 is_private_ip() { [[ $1 =~ ^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 is_cert_method() { [[ $1 == http || $1 == dns ]]; }
+is_site()        { [[ $1 == page || $1 == redirect ]]; }
 is_exit_vless()  { [[ $1 == direct || $1 == ip2 ]]; }
 is_exit_mieru()  { [[ $1 == direct || $1 == warp || $1 == ip2 ]]; }
 is_variant()     { [[ $1 == [123] ]]; }
@@ -761,6 +763,160 @@ setup_xray() { # порт uuid путь sendThrough
     check_meta wired-xray
 }
 
+# ---------- сайт-заглушка ----------
+# До 0.2.2 была только переадресация: адрес в настройках есть, а выбора ещё нет. Её и оставляем
+site_mode() { st SITE "$([[ -n $(st DECOY) ]] && echo redirect || echo page)"; }
+site_url()  { [[ $(site_mode) == page ]] || st DECOY; } # пусто — свой сайт
+
+choose_site() { # → O_SITE и O_DECOY
+    if [[ -n $O_DECOY ]]; then
+        [[ $O_SITE != page ]] || die "--decoy — это адрес для переадресации. Уберите его или укажите --site redirect"
+        O_SITE=${O_SITE:-redirect}
+    fi
+    [[ -n $O_SITE ]] || ((YES)) || note "Дальше — что увидит посторонний, если откроет домен в браузере. На работу VPN это не влияет"
+    choose O_SITE "Чем прикрыть домен?" "$(site_mode)" is_site \
+        "page|Простой сайт — установщик создаст страничку, домен выглядит обычным сайтом" \
+        "redirect|Переадресация — посетитель попадёт на другой сайт, например в Википедию"
+    [[ $O_SITE == page ]] || ask O_DECOY "Куда переадресовать посторонних" "$(st DECOY https://www.wikipedia.org/)" is_url
+}
+
+rnd() { shuf -i "$1-$2" -n 1; }
+
+# Вид, цвета и тексты случайные, а не вычислены из домена: код открыт, и страницу любого домена можно было бы
+# посчитать заранее и сравнить. Слов про VPN здесь быть не должно, это проверяет tests/run.sh
+site_text() { # вид — четыре случайные строки «заголовок|текст»
+    case $1 in
+        notes) cat <<'EOF' ;;
+Sorting old photos|One folder per year is enough. I tried months and never opened most of them.
+Rye bread, third attempt|Less water, a longer rest, and a hotter oven for the first ten minutes.
+Fixing a wobbly table|It was the floor. A piece of cork under one leg solved it.
+Packing for two days|One bag, one book, a charger. Everything else stayed in the bag last time.
+Watering while away|A bottle with a small hole in the cap lasts about five days.
+Coffee at home|Same beans, slightly coarser grind, much better cup.
+Winter tyres|Book the change in September. By November there is a queue everywhere.
+Library card|It can be renewed by phone. It took me four years to find out.
+EOF
+        projects) cat <<'EOF' ;;
+Bookshelf|A narrow shelf for the hallway, made from leftover boards. Done, and only slightly crooked.
+Balcony garden|Herbs in old wooden boxes. The mint took over in the second month.
+City maps|Collecting old paper maps and marking the streets that no longer exist.
+Kitchen timer|A wooden box with one knob and a bell. It works but needs a nicer case.
+Family recipes|Typing up handwritten cards before the ink fades. About half of them are finished.
+Bird log|A notebook of birds seen from the window. Fourteen kinds so far.
+Desk lamp|Put a new cord on an old lamp and painted the base green.
+Bicycle|New chain, new brake pads, same old squeak.
+EOF
+        *) cat <<'EOF' ;;
+Now|Spending less time at the desk and more time outside.
+Reading|Mostly short stories, plus one long history book I keep putting down and picking up again.
+Kitchen|Learning to bake bread. The third loaf was almost good.
+Weekends|Long walks along the river, and usually the bus back.
+Music|Old records in the evening, the radio in the morning.
+Garden|Two tomato plants, some basil, and a lemon tree that has never produced a lemon.
+Photos|One picture a day. Most of them are deleted at the end of the month.
+Languages|Slowly working through a phrase book, one page before breakfast.
+EOF
+    esac | shuf -n 4
+}
+
+site_html() { # домен вид(personal|notes|projects)
+    local h p title ago=0 lead
+    case $2 in
+        notes) title=Notes lead=$(shuf -n 1 -e "Short notes, newest first." "Things I wrote down so I would not forget them." "Small notes to my future self.") ;;
+        projects) title=Projects lead=$(shuf -n 1 -e "Things I make in my spare time." "Small projects, mostly for myself." "A short list of finished and unfinished work.") ;;
+        *) title=Hello lead=$(shuf -n 1 -e "A small page about ordinary things." "This page changes slowly." "Thanks for stopping by.") ;;
+    esac
+    cat <<EOF
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title — $1</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+</head>
+<body>
+<header>
+<h1>$title</h1>
+<p>$lead</p>
+</header>
+<main>
+EOF
+    while IFS='|' read -r h p; do
+        printf '<article>\n<h2>%s</h2>\n' "$h"
+        if [[ $2 == notes ]]; then
+            ago=$((ago + $(rnd 6 45)))
+            printf '<p><time datetime="%s">%s</time></p>\n' "$(date -d "-$ago days" +%F)" "$(date -d "-$ago days" '+%-d %B %Y')"
+        fi
+        printf '<p>%s</p>\n</article>\n' "$p"
+    done < <(site_text "$2")
+    cat <<EOF
+</main>
+<footer>$1, $(date +%Y)</footer>
+</body>
+</html>
+EOF
+}
+
+site_css() { # оттенок 0-359
+    local fonts=('Georgia, "Times New Roman", serif' 'system-ui, "Segoe UI", Roboto, sans-serif' '"Helvetica Neue", Arial, sans-serif')
+    cat <<EOF
+body { margin: 0 auto; max-width: $(rnd 34 46)rem; padding: $(rnd 2 5)rem 1.25rem; font: 1.0625rem/1.$(rnd 5 7) ${fonts[$(rnd 0 2)]}; color: #26282c; background: hsl($1, 25%, 98%); }
+h1 { margin: 0; font-size: 1.$(rnd 6 9)rem; color: hsl($1, 45%, 32%); }
+h2 { margin: 0; font-size: 1.$(rnd 1 3)rem; }
+p { margin: .4rem 0; }
+header { padding-bottom: 1rem; border-bottom: $(rnd 1 3)px solid hsl($1, 30%, 82%); }
+article { margin: 1.$(rnd 4 9)rem 0 0; }
+time, footer { color: #6b6f76; font-size: .9rem; }
+footer { margin-top: 3rem; }
+@media (prefers-color-scheme: dark) {
+  body { color: #d9dbde; background: hsl($1, 12%, 11%); }
+  h1 { color: hsl($1, 45%, 72%); }
+  header { border-color: hsl($1, 15%, 28%); }
+  time, footer { color: #9a9ea5; }
+}
+EOF
+}
+
+site_icon() { # домен оттенок
+    local l=${1:0:1}
+    cat <<EOF
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="$(rnd 3 16)" fill="hsl($2, 45%, 38%)"/><text x="16" y="22" font-family="sans-serif" font-size="18" text-anchor="middle" fill="#fff">${l^^}</text></svg>
+EOF
+}
+
+# /var/www тоже: при нашем umask install создал бы её закрытой для nginx. Права готовой папки не меняем
+site_dirs() { [[ -d ${SITE_ROOT%/*} ]] || install -d -m 0755 "${SITE_ROOT%/*}"; install -d -m 0755 "$SITE_ROOT" "$@"; }
+
+# Готовый сайт не трогаем: там могут быть свои файлы, и страница не должна меняться при каждом запуске
+site_create() { # домен
+    local d=$SITE_ROOT/$1 hue
+    [[ ! -f $d/index.html ]] || return 0
+    hue=$(rnd 0 359)
+    [[ -d $d ]] || tx_undo "site_rmdir $1"
+    site_dirs "$d" || die "не создалась папка $d (место на диске?)"
+    if put "$d/style.css" 0644 root:root < <(site_css "$hue"); then :; fi
+    if put "$d/favicon.svg" 0644 root:root < <(site_icon "$1" "$hue"); then :; fi
+    # Поиску страница не нужна: по одинаковым фразам нашлись бы все такие сайты сразу
+    if put "$d/robots.txt" 0644 root:root <<<$'User-agent: *\nDisallow: /'; then :; fi
+    if put "$d/index.html" 0644 root:root < <(site_html "$1" "$(shuf -n 1 -e personal notes projects)"); then :; fi
+    ok "Сайт создан: $d"
+}
+
+site_rmdir() { rmdir "$SITE_ROOT/$1" "$SITE_ROOT" 2>/dev/null || true; } # только пустые
+site_back() { [[ -d $SITE_ROOT/$1 ]] || { site_dirs; cp -a -- "$2" "$SITE_ROOT/$1"; }; } # домен копия — для отката
+
+site_remove() { # домен — только наша папка этого домена. Копия остаётся среди резервных
+    local d=$SITE_ROOT/$1 copy=$TX_DIR/files$SITE_ROOT/$1
+    is_domain "$1" && [[ -d $d ]] || return 0
+    mkdir -p "${copy%/*}"
+    cp -a -- "$d" "$copy"
+    tx_undo "site_back $1 $copy"
+    rm -rf -- "$d"
+    site_rmdir "$1"
+}
+
 # ---------- nginx ----------
 resync_nginx() { nginx -t && systemctl reload-or-restart nginx; }
 
@@ -812,7 +968,14 @@ EOF
     done
 }
 
-render_nginx_https() { # домен путь порт заглушка чужие(none|reject|dummy) [токен подписки]
+render_nginx_https() { # домен путь порт адрес_переадресации чужие(none|reject|dummy) [токен подписки]. Нет адреса — свой сайт
+    local other="return 302 $4;" page="" rest="return 302 $4;"
+    if [[ -z $4 ]]; then # неизвестный адрес и секретный путь без WebSocket отвечают одинаково: 404
+        other="return 404;"
+        page=$'\n'"    root $SITE_ROOT/$1;"$'\n    index index.html;\n'
+        # shellcheck disable=SC2016 # это переменные nginx
+        rest='try_files $uri $uri/ =404;'
+    fi
     if [[ $5 == dummy ]]; then
         cat <<EOF
 
@@ -850,10 +1013,10 @@ server {
     ssl_session_cache   shared:wiredvpn:5m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
-
+$page
     # только точный путь и только WebSocket — остальным заглушка
     location = $2 {
-        if (\$http_upgrade !~* "^websocket\$") { return 302 $4; }
+        if (\$http_upgrade !~* "^websocket\$") { $other }
         proxy_pass http://127.0.0.1:$3;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -867,7 +1030,7 @@ server {
 EOF
     [[ -z ${6:-} ]] || render_nginx_sub "$6"
     cat <<EOF
-    location / { return 302 $4; }
+    location / { $rest }
 }
 EOF
 }
@@ -972,26 +1135,30 @@ ws_code() { # домен путь [--resolve ...] → код ответа на W
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==' "https://$d$p" 2>/dev/null || true
 }
 
-check_vless_local() { # домен путь
-    local r=(--resolve "$1:443:127.0.0.1") c
+site_code() { if [[ $1 == page ]]; then echo 200; else echo 302; fi; } # чем отвечает заглушка: page|redirect
+
+check_vless_local() { # домен путь page|redirect
+    local r=(--resolve "$1:443:127.0.0.1") c want
+    want=$(site_code "$3")
     c=$(curl -sk -m 8 -o /dev/null -w '%{http_code}' "${r[@]}" "https://$1/" 2>/dev/null || true)
-    [[ $c == 302 ]] || { bad "Заглушка отвечает «$c», а должна 302"; return 1; }
+    [[ $c == "$want" ]] || { bad "Заглушка отвечает «$c», а должна $want$([[ $3 == redirect ]] || echo ". Файлы сайта: $SITE_ROOT/$1")"; return 1; }
     c=$(ws_code "$1" "$2" "${r[@]}")
     [[ $c == 101 ]] || { bad "WebSocket отвечает «$c», а должен 101"; return 1; }
-    ok "nginx и Xray отвечают правильно (заглушка 302, WebSocket 101)"
+    ok "nginx и Xray отвечают правильно (заглушка $want, WebSocket 101)"
 }
 
-check_vless_public() { # домен путь — подсказки, не ошибка
-    local h code c
+check_vless_public() { # домен путь page|redirect — подсказки, не ошибка
+    local h code c want
+    want=$(site_code "$3")
     h=$(curl -s -m 15 -o /dev/null -D - "https://$1/" 2>/dev/null | tr -d '\r' || true)
     code=$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' <<<"$h")
     if [[ -z $code ]]; then warn "https://$1 пока не открывается. Проверьте A-запись в Cloudflare (обновление DNS — до нескольких минут)."; return 0; fi
     if ! grep -qi '^cf-ray:' <<<"$h"; then warn "Домен отвечает мимо Cloudflare. Включите оранжевое облако (Proxied) у A-записи."; return 0; fi
     case $code in
-        302) PUBLIC_OK=1 ;;
+        "$want") PUBLIC_OK=1 ;;
         521 | 522 | 523) warn "Cloudflare не достучался до сервера (ошибка $code): откройте порт 443, проверьте IP в A-записи."; return 0 ;;
         525 | 526) warn "Cloudflare не принял сертификат сервера (ошибка $code). Режим SSL должен быть Full (strict)."; return 0 ;;
-        *) warn "Через Cloudflare пришёл ответ $code, а ожидался 302."; return 0 ;;
+        *) warn "Через Cloudflare пришёл ответ $code, а ожидался $want."; return 0 ;;
     esac
     c=$(ws_code "$1" "$2")
     if [[ $c == 101 ]]; then ok "Через Cloudflare всё работает (заглушка и WebSocket)"
@@ -1707,7 +1874,7 @@ cmd_install_vless() {
         cert=$O_CERT
         if [[ $cert == dns && ! -f $CF_INI && -z ${WIRED_CF_TOKEN:-} ]] && ((YES)); then die "для --cert dns нужна переменная окружения WIRED_CF_TOKEN"; fi
     fi
-    ask O_DECOY "URL-заглушка для посторонних запросов" "$(st DECOY https://www.wikipedia.org/)" is_url
+    choose_site
     decoy=$O_DECOY
     ask O_XRAY_PORT "Внутренний порт Xray" "$(st XRAY_PORT 10000)" is_port
     xport=$O_XRAY_PORT
@@ -1725,7 +1892,7 @@ cmd_install_vless() {
     say ""
     fact "Домен" "$domain"
     fact "Выход" "$exit_mode"
-    fact "Заглушка" "$decoy"
+    fact "Заглушка" "$([[ $O_SITE == page ]] && echo "простой сайт" || echo "переадресация на $decoy")"
     say ""
     confirm "Начать установку?" y || { say "Отменено, ничего не изменено."; return 0; }
 
@@ -1758,19 +1925,23 @@ cmd_install_vless() {
             [[ -f $ETC/dummy.crt ]] || run openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=localhost" -keyout "$ETC/dummy.key" -out "$ETC/dummy.crt"
         fi
     fi
+    [[ $O_SITE != page ]] || site_create "$domain"
     { render_nginx_http "$domain"; render_nginx_https "$domain" "$path" "$xport" "$decoy" "$strangers" "$(st SUB_TOKEN)"; } >"$ETC/nginx.tmp"
     apply_nginx <"$ETC/nginx.tmp"
     rm -f "$ETC/nginx.tmp"
-    check_vless_local "$domain" "$path" || die "проверка на сервере не прошла"
+    check_vless_local "$domain" "$path" "$O_SITE" || die "проверка на сервере не прошла"
 
     [[ $was == "$domain" ]] || unset 'ST[CF_IPS]' # адреса были от другого домена
-    ST[VLESS]=1 ST[DOMAIN]=$domain ST[LE_EMAIL]=$email ST[CERT_METHOD]=$cert ST[DECOY]=$decoy
+    ST[VLESS]=1 ST[DOMAIN]=$domain ST[LE_EMAIL]=$email ST[CERT_METHOD]=$cert ST[SITE]=$O_SITE
     ST[XRAY_PORT]=$xport ST[VLESS_UUID]=$uuid ST[WS_PATH]=$path ST[VLESS_EXIT]=$exit_mode
+    if [[ $O_SITE == redirect ]]; then ST[DECOY]=$decoy
+    # Прежние сайты не забываем: удалять их надо вместе с VLESS
+    elif [[ " $(st SITES) " != *" $domain "* ]]; then ST[SITES]="$(st SITES)${ST[SITES]:+ }$domain"; fi
     write_client_files
     state_save
     persist_self
     tx_commit
-    check_vless_public "$domain" "$path"
+    check_vless_public "$domain" "$path" "$O_SITE"
     # Пока домен не открывается снаружи, радоваться рано: пусть на экране останется подсказка
     ((!PUBLIC_OK)) || celebrate
     fw_note "443/tcp и 80/tcp"
@@ -1779,7 +1950,9 @@ cmd_install_vless() {
     if [[ -n $was && $was != "$domain" ]]; then
         warn "Домен сменился. Ссылки и адрес подписки с $was больше не работают, добавьте в клиенты новые"
         note "Сертификат $was оставлен (удалить: certbot delete --cert-name $was)"
+        [[ " $(st SITES) " != *" $was "* ]] || note "Файлы сайта $was оставлены, удалятся вместе с VLESS"
     fi
+    [[ $O_SITE != page ]] || note "Файлы сайта можно заменить своими: $SITE_ROOT/$domain"
     if [[ -z $(st SUB_TOKEN) ]]; then note "Чтобы профиль в Clash обновлялся сам: wired-vpn subscription"
     elif ((O_ROTATE)); then note "Адрес подписки прежний: клиенты сами получат новые ключи. Сменить и его: wired-vpn subscription --rotate"; fi
     show_after_install
@@ -1801,7 +1974,7 @@ cmd_subscription() { # создать или обновить подписку, 
     case $(cat "$NGX" 2>/dev/null) in *ssl_reject_handshake*) strangers=reject ;; *"$ETC/dummy.crt"*) strangers=dummy ;; esac
     tx_undo resync_nginx
     { render_nginx_http "$(st DOMAIN)"
-      render_nginx_https "$(st DOMAIN)" "$(st WS_PATH)" "$(st XRAY_PORT)" "$(st DECOY)" "$strangers" "$token"; } >"$ETC/nginx.tmp"
+      render_nginx_https "$(st DOMAIN)" "$(st WS_PATH)" "$(st XRAY_PORT)" "$(site_url)" "$strangers" "$token"; } >"$ETC/nginx.tmp"
     apply_nginx <"$ETC/nginx.tmp"
     rm -f "$ETC/nginx.tmp"
     check_sub_local || die "проверка подписки на сервере не прошла"
@@ -1984,8 +2157,8 @@ cmd_status() {
             days=$((($(date -d "$(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$d/fullchain.pem" | cut -d= -f2)" +%s) - $(date +%s)) / 86400))
             if ((days > 14)); then ok "Сертификат: ещё $days дн."; else bad "Сертификат: осталось $days дн. Проверьте: certbot renew --dry-run"; fails=1; fi
         else bad "Нет сертификата"; fails=1; fi
-        check_vless_local "$d" "$(st WS_PATH)" || fails=1
-        check_vless_public "$d" "$(st WS_PATH)"
+        check_vless_local "$d" "$(st WS_PATH)" "$(site_mode)" || fails=1
+        check_vless_public "$d" "$(st WS_PATH)" "$(site_mode)"
         if [[ -n $(st SUB_TOKEN) ]]; then check_sub_local || fails=1; fi
         check_meta wired-xray
     fi
@@ -2014,12 +2187,23 @@ mita_purge() {
     guard_remove mita
 }
 
+# Откат этого не вернёт, поэтому удаляем в самом конце, когда всё остальное уже получилось
+purge_vless() { # домен
+    rm -rf "$LIB"/bin/xray-* "$ACME_ROOT"
+    if ((O_PURGE)); then
+        certbot delete --non-interactive --cert-name "$1" >>"$LOG" 2>&1 || true
+        rm -f "$CF_INI"
+        ok "Сертификат $1 удалён"
+    else
+        say "  Сертификат $1 оставлен (удалить: certbot delete --cert-name $1)"
+    fi
+}
+
 remove_vless() {
     [[ $(st VLESS) == 1 ]] || return 0
-    local d
-    d=$(st DOMAIN)
+    local s
     step "Удаляю VLESS"
-    tx_save "$NGX" "$XRAY_UNIT" "$XRAY_WANTS" "$XRAY_JSON" "$LE_HOOK"
+    tx_save "$NGX" "$XRAY_UNIT" "$XRAY_WANTS" "$XRAY_JSON" "$LE_HOOK" "$ETC/dummy.crt" "$ETC/dummy.key"
     tx_undo resync_nginx
     tx_undo resync_xray
     tx_undo sub_resync
@@ -2028,16 +2212,9 @@ remove_vless() {
     rm -f "$NGX" "$XRAY_UNIT" "$XRAY_JSON" "$LE_HOOK" "$ETC"/dummy.{crt,key}
     run systemctl daemon-reload
     if nginx -t >>"$LOG" 2>&1; then run systemctl reload-or-restart nginx; else warn "В чужих настройках nginx ошибка, не перезапускаю: nginx -t"; fi
-    rm -rf "$LIB"/bin/xray-* "$ACME_ROOT"
-    if ((O_PURGE)); then
-        certbot delete --non-interactive --cert-name "$d" >>"$LOG" 2>&1 || true
-        rm -f "$CF_INI"
-        ok "Сертификат $d удалён"
-    else
-        say "  Сертификат $d оставлен (удалить: certbot delete --cert-name $d)"
-    fi
+    for s in $(st SITES); do site_remove "$s"; done
     fw_revoke 80/tcp 443/tcp
-    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]'
+    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[SITE]' 'ST[SITES]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]'
     ok "VLESS удалён. Пакеты nginx и certbot оставлены: ими могут пользоваться другие сайты."
 }
 
@@ -2072,7 +2249,7 @@ remove_mieru() {
 }
 
 cmd_uninstall() { # vless|mieru|all
-    local what=${1:-all}
+    local what=${1:-all} gone=""
     case $what in vless | mieru | all) ;; *) die "что удалить: vless, mieru или all" ;; esac
     if [[ $(st VLESS)$(st MIERU) != *1* ]]; then
         say "Удалять нечего."
@@ -2080,6 +2257,7 @@ cmd_uninstall() { # vless|mieru|all
         return 0
     fi
     confirm "Удалить ($what)? Ссылки клиентов перестанут работать." "$( ((YES)) && echo y || echo n)" || { say "Отменено."; return 0; }
+    [[ $what == mieru || $(st VLESS) != 1 ]] || gone=$(st DOMAIN)
     tx_begin "uninstall-$what"
     [[ $what == mieru ]] || remove_vless
     [[ $what == vless ]] || remove_mieru
@@ -2088,6 +2266,7 @@ cmd_uninstall() { # vless|mieru|all
     write_client_files
     state_save
     tx_commit
+    [[ -z $gone ]] || purge_vless "$gone"
     if [[ $(st VLESS)$(st MIERU) != *1* ]]; then
         remove_own_dirs
         ((LEFTOVERS)) || printf ' [%s  OK  %s] WIRED VPN удалён полностью\n' "$C_G" "$C_0" >&2
@@ -2178,7 +2357,9 @@ wired-vpn uninstall [vless|mieru|all] [--purge]
 
 VLESS:
   --exit direct|ip2
-  --domain ДОМЕН  --email ПОЧТА  --cert http|dns  --decoy URL  --xray-port 10000
+  --domain ДОМЕН  --email ПОЧТА  --cert http|dns  --xray-port 10000
+  --site page           посторонние видят простой сайт, установщик создаст его сам (так по умолчанию)
+  --site redirect  --decoy URL      посторонние попадают на другой сайт
   Токен Cloudflare для --cert dns: переменная окружения WIRED_CF_TOKEN
 
 mieru:
@@ -2199,10 +2380,10 @@ parse_flags() {
             --replace-mita) O_REPLACE_MITA=1 ;;
             --accept-warp-tos) O_WARP_TOS=1 ;;
             --accept-net-change) O_NET_OK=1 ;;
-            --domain | --email | --cert | --decoy | --xray-port | --exit | --port | --server-ip | --entry-ip | --exit-ip | --exit-gw)
+            --domain | --email | --cert | --site | --decoy | --xray-port | --exit | --port | --server-ip | --entry-ip | --exit-ip | --exit-gw)
                 (($# >= 2)) || die "у параметра $1 нет значения"
                 case $1 in
-                    --domain) O_DOMAIN=$2 ;; --email) O_EMAIL=$2 ;; --cert) O_CERT=$2 ;; --decoy) O_DECOY=$2 ;;
+                    --domain) O_DOMAIN=$2 ;; --email) O_EMAIL=$2 ;; --cert) O_CERT=$2 ;; --site) O_SITE=$2 ;; --decoy) O_DECOY=$2 ;;
                     --xray-port) O_XRAY_PORT=$2 ;; --exit) O_EXIT=$2 ;; --port) O_PORT=$2 ;; --server-ip) O_SERVER_IP=$2 ;;
                     --entry-ip) O_ENTRY_IP=$2 ;; --exit-ip) O_EXIT_IP=$2 ;; --exit-gw) O_EXIT_GW=$2 ;;
                 esac

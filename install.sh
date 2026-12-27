@@ -1,14 +1,16 @@
 #!/bin/sh
-# WIRED VPN 0.2.1 — запуск установки на сервере (Ubuntu 22.04+, Debian 12+).
+# WIRED VPN 0.2.2 — запуск установки на сервере (Ubuntu 22.04+, Debian 12+).
 #
-#   Одной командой:  curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh | sudo sh
-#   Из папки:        sudo sh install.sh
+#   На сервере под root:
+#     curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.2/install.sh -o /root/wired-install.sh
+#     sh /root/wired-install.sh
+#   Из папки:        sh install.sh
 #
-# Параметры передаются дальше:  sudo sh install.sh install-mieru --exit direct --yes
+# Параметры передаются дальше:  sh install.sh install-mieru --exit direct --yes
 set -eu
 
 # Откуда брать server.sh, если его нет рядом: тег той же версии
-BASE_URL=${WIRED_BASE_URL:-https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1}
+BASE_URL=${WIRED_BASE_URL:-https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.2}
 
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 

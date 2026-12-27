@@ -49,7 +49,7 @@ readme_flags() {
     local f bad=0
     while IFS= read -r f; do
         grep -qE -- "^ +(--[a-z-]+ \| )*$f( |\))" server.sh || { echo "server.sh не знает $f"; bad=1; }
-    done < <(grep -oE -- '--(yes|purge|rotate|exit|domain|cert|email|port|server|entry|accept|replace)[a-z0-9-]*' README.md | sort -u)
+    done < <(grep -oE -- '--(yes|purge|rotate|exit|domain|cert|email|port|server|entry|accept|replace|site|decoy)[a-z0-9-]*' README.md | sort -u)
     return $bad
 }
 t "все параметры из README есть в server.sh" readme_flags
@@ -126,6 +126,53 @@ nginx_https() { srv render_nginx_https vpn.example.com /p 10000 https://www.wiki
 t "nginx: точный путь и заглушка" grep -q 'location = /p {' <<<"$(nginx_https reject)"
 t "nginx: заголовки Upgrade и Connection" grep -q 'Connection "upgrade"' <<<"$(nginx_https none)"
 t "nginx: чужой default_server не трогаем" not grep -q default_server <<<"$(nginx_https none)"
+
+echo "Сайт-заглушка"
+srv render_nginx_https vpn.example.com /p 10000 "" none >"$T/n-page"
+line() { grep -qxF -- "$2" "$T/$1" || { echo "нет строки: $2"; cat "$T/$1"; return 1; }; } # файл строка
+t "nginx: файлы сайта из папки домена" line n-page '    root /var/www/wired-site/vpn.example.com;'
+t "nginx: чего нет, то 404" line n-page '    location / { try_files $uri $uri/ =404; }'
+t "nginx: секретный путь без WebSocket — тоже 404" line n-page '        if ($http_upgrade !~* "^websocket$") { return 404; }'
+t "nginx: WebSocket по точному пути идёт в Xray" same "$(sed -n '/location = \/p {/,/^    }/p' "$T/n-page" | grep -cE 'proxy_pass http://127.0.0.1:10000;|Upgrade \$http_upgrade;')" 2
+t "nginx: свой сайт никуда не переадресует" not grep -q 'return 302' "$T/n-page"
+t "nginx: в режиме переадресации папки сайта нет" not grep -qE 'root |try_files|404' <<<"$(nginx_https none)"
+page_ok() { # каждый вид страницы: домен в заголовке, все файлы свои, запретных слов нет
+    local kind i d=blog.example.com
+    for kind in personal notes projects; do
+        for i in 1 2 3 4 5; do
+            site_html $d $kind >"$T/page"
+            grep -q "^<title>[A-Z][a-z]* — $d</title>\$" "$T/page" || { echo "$kind: нет домена в заголовке"; return 1; }
+            [[ $(grep -oE '(href|src|action)="[^"]*"' "$T/page" | sort | paste -sd ' ') == 'href="/favicon.svg" href="/style.css"' ]] || { echo "$kind: чужие ссылки"; return 1; }
+            [[ $(grep -c '^<h2>..*</h2>$' "$T/page") == 4 && $(sort "$T/page" | grep '^<h2>' | uniq -d) == "" ]] || { echo "$kind: разделов не четыре"; return 1; }
+            [[ $(grep -oE '<(article|h1|h2|p|main|header|footer|time|body|html|head|title)[ >]' "$T/page" | wc -l) == $(grep -oE '</[a-z0-9]+>' "$T/page" | wc -l) ]] || { echo "$kind: незакрытый тег"; return 1; }
+        done
+    done
+}
+t "страница: домен в заголовке, 4 раздела, только свои файлы" srv page_ok
+neutral() { # в том, что видит посторонний, — все тексты целиком, а не только выпавшие
+    local bad
+    bad=$( { sed -n '/^site_text() {/,/^# Готовый сайт/p' server.sh | grep -v '^#'; } | grep -niE 'vpn|proxy|vless|xray|wired|mieru|clash|tunnel|прокси|туннел' | grep -v '^1:')
+    [[ -z $bad ]] || { echo "$bad"; return 1; }
+}
+t "страница: нейтральные тексты, ни слова про VPN" neutral
+differ() { [[ $(for _ in 1 2 3 4 5 6; do { site_html blog.example.com notes; site_css "$(rnd 0 359)"; } | md5sum; done | sort -u | wc -l) -ge 5 ]]; }
+t "у одного домена страницы каждый раз разные" srv differ
+if command -v python3 >/dev/null; then
+    xml() { srv site_icon blog.example.com 200 | python3 -c 'import sys, xml.dom.minidom as m; d = m.parse(sys.stdin); sys.exit(0 if d.documentElement.tagName == "svg" and d.getElementsByTagName("text")[0].firstChild.data == "B" else 1)'; }
+    t "значок: правильный SVG с первой буквой домена" xml
+fi
+css_ok() { site_css 200 >"$T/css"; [[ $(tr -cd '{' <"$T/css" | wc -c) == $(tr -cd '}' <"$T/css" | wc -c) ]] && ! grep -nE '\$|:[[:space:]]*;|url\(|@import' "$T/css"; }
+t "стили: скобки сходятся, ничего не грузится со стороны" srv css_ok
+site() { srv eval "exec 3</dev/null; ST=(); $1; YES=1; choose_site; echo \"\$O_SITE \$O_DECOY\""; } # что было и что задано → выбор
+t "новая установка: простой сайт" same "$(site :)" "page "
+t "установка из прежних версий: переадресация остаётся" same "$(site 'ST[DECOY]=https://example.com/')" "redirect https://example.com/"
+t "сайт выбран раньше: остаётся сайт" same "$(site 'ST[SITE]=page ST[DECOY]=https://example.com/')" "page "
+t "--decoy без --site: переадресация, как раньше" same "$(site 'O_DECOY=https://example.com/')" "redirect https://example.com/"
+t "--site redirect: адрес по умолчанию" same "$(site 'O_SITE=redirect')" "redirect https://www.wikipedia.org/"
+t "--site page вместе с --decoy: ошибка" refuse_srv "--site redirect" 'exec 3</dev/null; YES=1 O_SITE=page O_DECOY=https://example.com/; choose_site'
+t "--site с другим словом: ошибка" refuse_srv "неправильное значение" 'exec 3</dev/null; YES=1 O_SITE=blog; choose_site'
+t "меню: цифра 2 и свой адрес" same "$(srv eval 'exec 3<<<$'"'"'2\nhttps://example.com/'"'"'; ST=(); choose_site 2>/dev/null; echo "$O_SITE $O_DECOY"')" "redirect https://example.com/"
+t "меню: Enter — простой сайт, адрес не спрашивает" same "$(srv eval 'exec 3<<<""; ST=(); choose_site 2>/dev/null; echo "$O_SITE $O_DECOY"')" "page "
 
 echo "Профиль Clash и адреса Cloudflare"
 clash() { srv eval "ST[CF_IPS]='$1'; render_clash $2 $3"; } # адреса vless mieru

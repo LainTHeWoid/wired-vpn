@@ -1,4 +1,4 @@
-# WIRED VPN 0.2.1
+# WIRED VPN 0.2.2
 
 [![tests](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml/badge.svg)](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml)
 
@@ -16,7 +16,7 @@
 Нужен VPS с Ubuntu 22.04+ или Debian 12+ и root-доступом.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh -o /root/wired-install.sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.2/install.sh -o /root/wired-install.sh
 sh /root/wired-install.sh
 ```
 
@@ -25,7 +25,7 @@ sh /root/wired-install.sh
 Если заходите под обычным пользователем, а не root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh -o /tmp/wired-install.sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.2/install.sh -o /tmp/wired-install.sh
 sudo sh /tmp/wired-install.sh
 ```
 
@@ -48,7 +48,25 @@ sudo sh /tmp/wired-install.sh
 
 Подготовьте новый домен в Cloudflare, как описано выше, снова выберите VLESS в меню и введите его. Или без вопросов: `wired-vpn install-vless --domain new.example.com --yes`.
 
-Пока выпускается сертификат, прежний домен работает. Если что-то не получится, всё останется на нём. После смены в клиенты нужно добавить новую ссылку или подписку: в них другой домен, а ключи и токен прежние.
+Пока выпускается сертификат, прежний домен работает. Если что-то не получится, всё останется на нём. После смены в клиенты нужно добавить новую ссылку или подписку: в них другой домен, а ключи и токен прежние. Если домен прикрыт простым сайтом, для нового создаётся свой, а прежний остаётся на диске до удаления VLESS.
+
+### Что видит посторонний
+
+Кто-то откроет ваш домен в браузере или будет проверять его автоматически. До VPN он не доберётся: для этого нужен секретный путь, а на все остальные адреса отвечает заглушка. Установщик спросит, какая.
+
+| Вариант | Что откроется | Без меню |
+|---|---|---|
+| Простой сайт (по умолчанию) | маленькая страница: личная, заметки или проекты | `--site page` |
+| Переадресация | другой сайт, например Википедия | `--site redirect --decoy https://www.wikipedia.org/` |
+
+С простым сайтом домен выглядит обычным: страница открывается, а несуществующие адреса отвечают 404. Секретный путь без WebSocket отвечает так же.
+
+- Файлы лежат в `/var/www/wired-site/<домен>/`: `index.html`, `style.css`, `favicon.svg`, `robots.txt`. Вид, цвета и тексты выбираются случайно и потом не меняются.
+- **Лучше заменить их своими.** Код установщика открыт, и заготовки из него можно узнать. Повторная установка готовый сайт не трогает.
+- Домен написан на странице и виден в сертификате. Возьмите поддомен без слова `vpn`, например `notes.example.com`.
+- `robots.txt` просит поисковики не показывать страницу.
+- Если VLESS стоял до версии 0.2.2, переадресация останется, пока вы не выберете сайт в меню или не добавите `--site page`.
+- Вместе с VLESS удаляются и сайты, которые создал установщик. Их копии лежат в `/var/backups/wired-vpn/`, пока вы не удалите всё с `--purge`.
 
 ### Несколько адресов Cloudflare
 
@@ -113,7 +131,7 @@ wired-vpn subscription --rotate   # новый адрес, старый сраз
 - Если Cloudflare отвечает 403, выключите для домена Bot Fight Mode и режим Under Attack: Clash не умеет проходить проверку браузера.
 - В cloud-init вывод команд попадает в журнал. Пишите `wired-vpn subscription >/dev/null`, а адреса потом смотрите через `sudo wired-vpn show`.
 
-Токен случайный, 48 знаков. Открываются только эти два файла и только запросом GET, на все остальные адреса сервер отвечает заглушкой. Ответы не кэшируются и закрыты от поисковиков. В журналы установщика и nginx токен не попадает.
+Токен случайный, 48 знаков. Открываются только эти два файла и только запросом GET, на все остальные адреса сервер отвечает [заглушкой](#что-видит-посторонний). Ответы не кэшируются и закрыты от поисковиков. В журналы установщика и nginx токен не попадает.
 
 ### Без вопросов: панель провайдера и cloud-init
 
@@ -130,7 +148,7 @@ sudo sh install.sh install-vless --domain vpn.example.com --yes
 ```yaml
 #cloud-config
 runcmd:
-  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh && sh /root/wired-install.sh install-mieru --yes
+  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.2/install.sh && sh /root/wired-install.sh install-mieru --yes
 ```
 
 **Скрипт в панели** (Startup script, запускается от root):
@@ -138,7 +156,7 @@ runcmd:
 ```sh
 #!/bin/sh
 set -e
-curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.1/install.sh
+curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.2/install.sh
 sh /root/wired-install.sh install-mieru --yes
 ```
 
@@ -179,6 +197,7 @@ sudo sh install.sh install-mieru --yes --exit ip2 --accept-net-change \
 | `/etc/wired-vpn/client/` | ссылки, `clash.yaml`, `mieru-client.json` |
 | `/etc/wired-vpn/` | настройки и ключи, доступ только у root |
 | `/var/www/wired-sub/<токен>/` | файлы подписки, читает их только nginx |
+| `/var/www/wired-site/<домен>/` | сайт-заглушка, файлы можно заменить своими |
 | `/var/backups/wired-vpn/` | копии файлов перед каждой установкой |
 | `/var/log/wired-vpn.log` | журнал, паролей в нём нет |
 
@@ -188,7 +207,7 @@ sudo sh install.sh install-mieru --yes --exit ip2 --accept-net-change \
 wired-vpn uninstall
 ```
 
-Можно удалить что-то одно: `wired-vpn uninstall vless` или `mieru`. Вместе с VLESS удаляется и подписка: её адреса в nginx и файлы. Вместе с mieru удаляется и WARP, если его ставил установщик: регистрация, пакет, репозиторий и данные. С `--purge` удалятся ещё сертификат, копии и журнал. nginx и certbot остаются, ими могут пользоваться другие сайты. Если `wired-vpn` не запускается, есть `sh uninstall.sh`.
+Можно удалить что-то одно: `wired-vpn uninstall vless` или `mieru`. Вместе с VLESS удаляются подписка (её адреса в nginx и файлы) и сайт-заглушка. Вместе с mieru удаляется и WARP, если его ставил установщик: регистрация, пакет, репозиторий и данные. С `--purge` удалятся ещё сертификат, копии и журнал. nginx и certbot остаются, ими могут пользоваться другие сайты. Если `wired-vpn` не запускается, есть `sh uninstall.sh`.
 
 
 ## Что нужно знать
