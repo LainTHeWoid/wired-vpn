@@ -1,5 +1,5 @@
 #!/bin/sh
-# WIRED VPN 0.1.0 — чистое удаление с сервера.
+# WIRED VPN 0.2.0 — чистое удаление с сервера.
 #   sudo sh uninstall.sh            спросит подтверждение
 #   sudo sh uninstall.sh --yes      без вопросов
 #   sudo sh uninstall.sh --purge    удалить ещё сертификат, копии и журнал

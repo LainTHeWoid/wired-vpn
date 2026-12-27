@@ -7,7 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 SCRIPTS=(install.sh server.sh uninstall.sh)
 if [[ ${1:-} == sums ]]; then
-    sha256sum "${SCRIPTS[@]}" >SHA256SUMS
+    sha256sum "${SCRIPTS[@]}" success.txt >SHA256SUMS
     echo "SHA256SUMS обновлён"
     exit 0
 fi
@@ -30,8 +30,9 @@ echo "Синтаксис"
 if command -v dash >/dev/null; then SH=dash; else SH="sh"; fi
 t "server.sh" bash -n server.sh
 for f in install.sh uninstall.sh; do t "$f" $SH -n $f; done
-t "нет Windows-переносов строк" not grep -l $'\r' "${SCRIPTS[@]}" tests/run.sh
+t "нет Windows-переносов строк" not grep -l $'\r' "${SCRIPTS[@]}" tests/run.sh success.txt
 t "SHA256SUMS совпадает (иначе: bash tests/run.sh sums)" sha256sum -c --quiet SHA256SUMS
+t "в SHA256SUMS есть все файлы, которые скачивает install.sh" same "$(sed 's/.* [ *]//' SHA256SUMS | sort | tr '\n' ' ')" "install.sh server.sh success.txt uninstall.sh "
 if command -v shellcheck >/dev/null; then t "shellcheck" shellcheck -x "${SCRIPTS[@]}" tests/run.sh; else no "shellcheck не установлен — пропуск"; fi
 
 echo "Адрес проекта и справка"
@@ -41,6 +42,7 @@ address() {
     ! grep -n 'YOUR[_]' "${SCRIPTS[@]}" README.md || return 1
     bases=$(grep -ohE 'https://raw\.githubusercontent\.com/[^/]+/[^/]+/v[0-9.]+[0-9]' install.sh README.md | sort -u)
     if [[ $(wc -l <<<"$bases") != 1 || $bases != */v$v ]]; then echo "адреса: $bases, версия: $v"; return 1; fi
+    ! grep -LE "^# WIRED VPN ${v//./\\.}( |\$)" "${SCRIPTS[@]}" README.md | grep . || { echo "в первых строках этих файлов другой номер, а нужен $v"; return 1; }
 }
 t "адрес везде один, тег совпадает с версией" address
 readme_flags() {
@@ -72,9 +74,10 @@ personal() {
 }
 if compgen -G 'clash_*.yaml' >/dev/null; then t "ничего из clash_*.yaml не попало в проект" personal; else no "clash_*.yaml рядом нет — сверять не с чем"; fi
 public_ips() {
-    local found
+    local found nets
+    nets=$(sed -n 's/^readonly CF_NETS="\(.*\)"$/\1/p' server.sh | tr ' ' '\n' | sed 's|/.*||; s/\./\\./g' | paste -sd '|') # общие сети Cloudflare
     found=$(grep -ohE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "${FILES[@]}" | sort -u |
-        grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$|77\.88\.8\.[18]$)')
+        grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$)' | grep -vxE "${nets:-нет}|104\.16\.0\.[1-9]")
     [[ -z $found ]] || { echo "$found"; return 1; }
 }
 t "нет чужих публичных IP" public_ips
@@ -91,6 +94,11 @@ srv() (
     ST[SERVER_PUBLIC]=192.0.2.10 ST[MIERU_PORT]=30443 ST[MIERU_USER]=u1234 ST[MIERU_PASS]=pass5678
     "$@"
 )
+refuse_srv() { # ожидаемая_причина код
+    local out
+    if out=$(srv eval "$2" 2>&1 </dev/null); then echo "не отказал: $out"; return 1; fi
+    [[ $out == *"$1"* ]] || { echo "другая причина: $out"; return 1; }
+}
 t "ссылка VLESS" same "$(srv vless_link)" \
     "vless://11111111-2222-4333-8444-555555555555@vpn.example.com:443?encryption=none&security=tls&sni=vpn.example.com&fp=chrome&alpn=http%2F1.1&type=ws&host=vpn.example.com&path=%2F0a1b2c3d4e5f#wired-vless"
 t "ссылка mieru" same "$(srv mieru_link)" \
@@ -118,7 +126,108 @@ nginx_https() { srv render_nginx_https vpn.example.com /p 10000 https://www.wiki
 t "nginx: точный путь и заглушка" grep -q 'location = /p {' <<<"$(nginx_https reject)"
 t "nginx: заголовки Upgrade и Connection" grep -q 'Connection "upgrade"' <<<"$(nginx_https none)"
 t "nginx: чужой default_server не трогаем" not grep -q default_server <<<"$(nginx_https none)"
-t "Clash: два сервера — запасной включается сам" grep -q 'type: fallback' <<<"$(srv render_clash 1 1)"
+
+echo "Профиль Clash и адреса Cloudflare"
+clash() { srv eval "ST[CF_IPS]='$1'; render_clash $2 $3"; } # адреса vless mieru
+clash "104.16.0.1 104.16.0.2" 1 1 >"$T/c-both"; clash "104.16.0.1 104.16.0.2" 1 0 >"$T/c-vless"; clash "" 1 0 >"$T/c-domain"; clash "" 1 1 >"$T/c-old"; clash "" 0 1 >"$T/c-mieru"
+group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | grep -E '^    ' | sed 's/^ *//' | paste -sd ' '; }
+field() { grep -E "^ +$2: " "$T/$1" | sed 's/.*: //' | sort | uniq -c | tr -s ' ' | sed 's/^ //' | paste -sd ' '; }
+CHECK="url: https://www.gstatic.com/generate_204 interval: 30"
+t "все узлы VLESS и mieru в группе, первый — домен" same "$(group c-both)" "type: fallback proxies: [vless-ws, vless-cf-1, vless-cf-2, mieru] $CHECK"
+t "без mieru: группа из узлов VLESS" same "$(group c-vless)" "type: fallback proxies: [vless-ws, vless-cf-1, vless-cf-2] $CHECK"
+t "адресов нет: домен и mieru" same "$(group c-old)" "type: fallback proxies: [vless-ws, mieru] $CHECK"
+t "один узел: переключать не на что" same "$(group c-domain) | $(group c-mieru)" "type: select proxies: [vless-ws, DIRECT] | type: select proxies: [mieru, DIRECT]"
+t "узлы: домен, потом адреса" same "$(sed -n 's/^    server: //p' "$T/c-vless" | paste -sd ' ')" "vpn.example.com 104.16.0.1 104.16.0.2"
+t "у каждого узла свой servername, Host, uuid, путь и TLS" same "$(for k in servername Host uuid path tls skip-cert-verify; do field c-vless $k; done | paste -sd ' ')" \
+    "3 vpn.example.com 3 vpn.example.com 3 11111111-2222-4333-8444-555555555555 3 /0a1b2c3d4e5f 3 true 3 false"
+dns() { grep -E "^ +\"?$1\"?: " "$T/c-both" | sed 's/^[^[]*//'; }
+DIRECT_DNS='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
+t "DNS: адрес сервера узнаём у 1.1.1.1 и 8.8.8.8" same "$(dns default-nameserver) $(dns proxy-server-nameserver)" "[1.1.1.1, 8.8.8.8] $DIRECT_DNS"
+t "DNS: российские сайты — напрямую, мимо VPN" same "$(dns direct-nameserver) $(dns geosite:category-ru) $(dns '\+\.ru.*')" "$DIRECT_DNS $DIRECT_DNS $DIRECT_DNS"
+t "DNS: остальные сайты — через VPN" same "$(dns nameserver)" '["https://1.1.1.1/dns-query#PROXY", "https://8.8.8.8/dns-query#PROXY"]'
+t "DNS Яндекса нигде нет" not grep -nE '77\.88\.' server.sh "$T"/c-*
+cf_edges() { # адреса из двух половин: чужих адресов в проекте быть не должно
+    local want a b
+    while read -r want a b; do
+        if srv is_cf_ip "$a.$b"; then [[ $want == да ]]; else [[ $want == нет ]]; fi || { echo "ошибка: $a.$b, должно быть $want"; return 1; }
+    done <<'EOF'
+да 104.16 0.0
+да 104.23 255.255
+да 104.27 255.255
+да 172.64 0.1
+да 172.71 255.255
+да 188.114 96.7
+да 162.159 1.1
+да 131.0 75.255
+нет 104.15 255.255
+нет 104.28 0.0
+нет 172.63 255.255
+нет 172.72 0.0
+нет 188.114 112.0
+нет 131.0 76.0
+нет 198.18 0.106
+нет 192.0 2.10
+нет 1.1 1
+нет abc def
+EOF
+}
+t "сети Cloudflare: границы" cf_edges
+# Ответы DNS: порядок разный, есть повторы, CNAME и адрес самого сервера
+NET='log() { :; }; curl() { case "$*" in *1.1.1.1/dns-query*) echo "{\"Answer\":[{\"type\":5,\"data\":\"a.example.net.\"},{\"type\":1,\"data\":\"104.16.0.2\"},{\"type\":1,\"data\":\"104.16.0.1\"}]}";; *dns.google/resolve*) echo "{\"Answer\": [{\"type\": 1, \"data\": \"104.16.0.1\"}, {\"type\": 1, \"data\": \"192.0.2.10\"}]}";; esac; }
+    dig() { case "$*" in *"NS vpn.example.com "*) ;; *"NS example.com "*) echo "ada.ns.cloudflare.com."; echo "ns1.example.net.";; *"A vpn.example.com @ada.ns.cloudflare.com."*) echo 104.16.0.3; echo ";; timed out";; esac; }'
+refresh() { srv eval "$NET; $1; cf_refresh 2>/dev/null; st CF_IPS"; }
+t "ответы 1.1.1.1, dns.google и DNS зоны: без повторов, по порядку" same "$(srv eval "$NET; domain_ips vpn.example.com" | paste -sd ' ')" "104.16.0.1 104.16.0.2 104.16.0.3 192.0.2.10"
+t "адрес самого сервера в профиль не попадает" same "$(refresh :)" "104.16.0.1 104.16.0.2 104.16.0.3"
+t "DNS молчит: прежние адреса остаются" same "$(refresh 'curl() { return 7; }; dig() { return 9; }; ST[CF_IPS]="104.16.0.7 104.16.0.8"')" "104.16.0.7 104.16.0.8"
+t "облако выключили: остаётся только домен" same "$(refresh 'curl() { echo "{\"Answer\":[{\"data\":\"192.0.2.10\"}]}"; }; dig() { :; }; ST[CF_IPS]=104.16.0.7')" ""
+
+echo "Подписка"
+TOKEN=$(printf 'ab%.0s' {1..24}) # выдуманный: 48 знаков
+nginx_sub() { srv render_nginx_https vpn.example.com /p 10000 https://www.wikipedia.org/ none "$TOKEN"; }
+nginx_sub >"$T/sub"
+SUB="$T/sub"
+has() { [[ $(grep -cF -- "$1" "$SUB") == "$2" ]] || { echo "ждали $2 раза: $1"; cat "$SUB"; return 1; }; }
+t "nginx: без подписки её адресов нет" not grep -q '/sub/' <<<"$(nginx_https none)"
+t "nginx: два точных адреса с токеном" same "$(grep -o 'location = /sub/.* {' "$SUB")" "location = /sub/$TOKEN/clash.yaml {"$'\n'"location = /sub/$TOKEN/vless.txt {"
+t "nginx: файлы берутся из папки токена" has "alias /var/www/wired-sub/$TOKEN/" 2
+t "nginx: только GET" has 'if ($request_method != GET) { return 405; }' 2
+t "nginx: список файлов закрыт" has 'autoindex off;' 2
+t "nginx: ответ не кэшируется" has 'add_header Cache-Control "no-store" always;' 2
+t "nginx: поисковикам нельзя" has 'add_header X-Robots-Tag "noindex, nofollow" always;' 2
+t "nginx: Clash обновляет профиль сам, раз в 12 часов" has 'add_header Profile-Update-Interval 12 always;' 1
+t "nginx: токен не попадает в журналы" same "$(grep -cE 'error_log /dev/null crit;|^        access_log off;' "$SUB")" 4
+t "nginx: остальные адреса — по-прежнему заглушка" has 'location / { return 302 https://www.wikipedia.org/; }' 1
+sub() { srv eval "ST[SUB_TOKEN]=$TOKEN; $1"; }
+t "адрес подписки" same "$(sub 'sub_url clash.yaml')" "https://vpn.example.com/sub/$TOKEN/clash.yaml"
+t "ссылка для Clash" same "$(sub sub_link)" "clash://install-config?url=https%3A%2F%2Fvpn.example.com%2Fsub%2F$TOKEN%2Fclash.yaml"
+t "без VLESS подписки нет: понятная ошибка" refuse_srv "Сначала установите его" 'cmd_subscription'
+t "токен: 48 знаков 0-9a-f" srv is_token "$TOKEN"
+t "токен: чужое значение не принимается" not srv is_token "$TOKEN/../x"
+t "токен не виден в списке процессов" same "$(sub 'curl() { echo "$@"; }; sub_get clash.yaml "$(st SUB_TOKEN)" -m 5')" "-s -m 5 -K -"
+t "токен длинный и случайный" grep -q 'token=$(openssl rand -hex 24)' server.sh
+
+echo "Анимация и вид"
+art_ok() { # размер каждой строки, знаки, цвета, номера кадров
+    awk '
+        $1 == "size" { w = $2; h = $3; n = 0; sizes++; next }
+        left > 0 { left--; t = substr($0, 1, w); c = substr($0, w + 2)
+            if (length(t) != w || substr($0, w + 1, 1) != "|" || t ~ /[^ -~]/ || length(c) > w) { print "строка " NR; bad = 1 }
+            for (i = 1; i <= length(c); i++) { l = substr(c, i, 1); if (l != " " && !(l in pal)) { print "нет цвета " l ", строка " NR; bad = 1 } }
+            next }
+        $1 == "colors" { for (i = 2; i <= NF; i++) pal[substr($i, 1, 1)] = 1 }
+        $1 == "order" { max = 0; for (i = 2; i <= NF; i++) if ($i > max) max = $i }
+        $1 == "frame" { if ($2 != n) { print "кадр " $2; bad = 1 } n++; left = h; if (n > max) full++ }
+        END { if (sizes != 2 || full != 2) { print "размеров " sizes ", полных " full; bad = 1 } exit bad }' success.txt
+}
+t "success.txt: кадры целые, цвета описаны" art_ok
+t "маленький размер помещается в окно 80x24" awk '$1 == "size" && $2 < 80 && $3 < 24 { ok = 1 } END { exit !ok }' success.txt
+frames() { srv art_frames success.txt 22 "$1"; }
+t "кадров столько, сколько в файле" same "$(frames 256 | tr -cd '\001' | wc -c)" 5
+t "256 цветов" grep -q $'\e\[38;5;68m' <<<"$(frames 256)"
+t "8 цветов" grep -q $'\e\[94m' <<<"$(frames 8)"
+t "NO_COLOR: кадры без цвета" not grep -q $'\e\[[0-9;]*m' <<<"$(frames 0)"
+t "без экрана анимации нет" same "$(srv eval 'HAS_TTY=1; celebrate' 2>&1)" ""
+t "без экрана вывод без управляющих знаков" not grep -q $'\e' <<<"$(srv eval 'log() { :; }; step a; ok b; warn c; bad d; err e; title f; note g; banner; run true' 2>&1)"
 
 echo "Метаданные провайдера"
 t "фильтр в службе Xray" grep -qx 'IPAddressDeny=169.254.0.0/16 100.100.100.200/32 fd00:ec2::254/128' <<<"$(srv eval 'XRAY_BIN=x; dns_in_meta() { return 1; }; render_xray_unit')"
@@ -138,11 +247,6 @@ t "--exit задан: вопроса нет" same "$(srv eval 'exec 3</dev/null;
 t "--yes: обычная без вопроса" same "$(srv eval 'exec 3</dev/null; YES=1; choose_variant; echo $O_EXIT')" direct
 
 echo "Без вопросов, WARP, второй IP"
-refuse_srv() { # ожидаемая_причина код
-    local out
-    if out=$(srv eval "$2" 2>&1 </dev/null); then echo "не отказал: $out"; return 1; fi
-    [[ $out == *"$1"* ]] || { echo "другая причина: $out"; return 1; }
-}
 t "--yes без домена: ошибка, а не ожидание ввода" refuse_srv "нужен параметр" 'YES=1; ask O_DOMAIN "Домен" "" is_domain'
 IP2='ip() { :; }; route_src() { echo 192.0.2.10; }; YES=1 O_ENTRY_IP=192.0.2.10 O_EXIT_IP=192.0.2.20 O_EXIT_GW=192.0.2.1'
 t "ip2 с --yes: без --accept-net-change отказ" refuse_srv "--accept-net-change" "$IP2; ask_dual_ip"

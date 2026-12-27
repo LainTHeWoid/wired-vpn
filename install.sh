@@ -1,19 +1,25 @@
 #!/bin/sh
-# WIRED VPN 0.1.0 — запуск установки на сервере (Ubuntu 22.04+, Debian 12+).
+# WIRED VPN 0.2.0 — запуск установки на сервере (Ubuntu 22.04+, Debian 12+).
 #
-#   Одной командой:  curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0/install.sh | sudo sh
+#   Одной командой:  curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh | sudo sh
 #   Из папки:        sudo sh install.sh
 #
 # Параметры передаются дальше:  sudo sh install.sh install-mieru --exit direct --yes
 set -eu
 
 # Откуда брать server.sh, если его нет рядом: тег той же версии
-BASE_URL=${WIRED_BASE_URL:-https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0}
+BASE_URL=${WIRED_BASE_URL:-https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0}
 
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 
-get() {
-    if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$2" "$1"; else wget -q -O "$2" "$1"; fi || die "не скачалось: $1"
+load() { if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$2" "$1"; else wget -q -O "$2" "$1"; fi; }
+get() { load "$1" "$2" || die "не скачалось: $1"; }
+
+# Сумма файла $1 в папке $tmp совпадает с SHA256SUMS
+sum_ok() {
+    want=$(sed -n "s/^\([0-9a-f]\{64\}\) [ *]$1\$/\1/p" "$tmp/SHA256SUMS")
+    have=$(sha256sum "$tmp/$1" | cut -d' ' -f1)
+    [ -n "$want" ] && [ "$want" = "$have" ]
 }
 
 # Всё внутри функции: если скрипт скачался не до конца, не выполнится ничего
@@ -32,9 +38,9 @@ main() {
         file=$tmp/server.sh
         get "$BASE_URL/server.sh" "$file"
         get "$BASE_URL/SHA256SUMS" "$tmp/SHA256SUMS"
-        want=$(sed -n 's/^\([0-9a-f]\{64\}\) [ *]server\.sh$/\1/p' "$tmp/SHA256SUMS")
-        have=$(sha256sum "$file" | cut -d' ' -f1)
-        if [ -z "$want" ] || [ "$want" != "$have" ]; then die "файл server.sh повреждён при скачивании, попробуйте ещё раз"; fi
+        sum_ok server.sh || die "файл server.sh повреждён при скачивании, попробуйте ещё раз"
+        # Анимация — украшение: не скачалась или повреждена, значит ставим без неё
+        { load "$BASE_URL/success.txt" "$tmp/success.txt" 2>/dev/null && sum_ok success.txt; } || rm -f "$tmp/success.txt"
     fi
 
     # При запуске через «curl | sh» клавиатура занята, поэтому вопросы читаем из терминала

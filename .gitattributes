@@ -1,3 +1,4 @@
 *.sh       text eol=lf
 *.yml      text eol=lf
 SHA256SUMS text eol=lf
+success.txt text eol=lf

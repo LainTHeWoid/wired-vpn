@@ -1,4 +1,4 @@
-# WIRED VPN 0.1.0
+# WIRED VPN 0.2.0
 
 [![tests](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml/badge.svg)](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml)
 
@@ -16,12 +16,14 @@
 Нужен VPS с Ubuntu 22.04+ или Debian 12+ и root-доступом.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh | sudo sh
 ```
 
 Можно и без загрузки с GitHub: скопируйте папку на сервер и запустите `sudo sh install.sh`.
 
 Откроется меню. В конце установщик покажет ссылку `vless://` или `mierus://` и создаст профиль Clash. Потом меню открывается командой `wired-vpn`.
+
+Когда всё установилось, в терминале проигрывается короткая ASCII-анимация. Любая клавиша её пропускает. Без терминала и в слишком маленьком окне её нет. Цвета отключает переменная `NO_COLOR=1`.
 
 ### Перед установкой VLESS
 
@@ -31,6 +33,30 @@ curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0/instal
 2. SSL/TLS → режим **Full (strict)**.
 3. Network → WebSockets включены.
 4. «Always Use HTTPS» на время установки выключено. Или выберите проверку домена `dns`, ей порт 80 не нужен.
+
+### Сменить домен VLESS
+
+Подготовьте новый домен в Cloudflare, как описано выше, снова выберите VLESS в меню и введите его. Или без вопросов: `wired-vpn install-vless --domain new.example.com --yes`.
+
+Пока выпускается сертификат, прежний домен работает. Если что-то не получится, всё останется на нём. После смены в клиенты нужно добавить новую ссылку или подписку: в них другой домен, а ключи и токен прежние.
+
+### Несколько адресов Cloudflare
+
+Cloudflare отдаёт домен сразу с нескольких IP. Установщик узнаёт их и кладёт в профиль Clash отдельными серверами:
+
+| Сервер в Clash | Куда подключается |
+|---|---|
+| `vless-ws` | к домену, адрес узнаёт сам Clash |
+| `vless-cf-1`, `vless-cf-2`, … | сразу к одному из адресов Cloudflare |
+| `mieru` | к вашему серверу напрямую, если mieru установлен |
+
+Все они в группе `PROXY`. Раз в 30 секунд Clash проверяет их и берёт первый рабочий сверху. Если провайдер закрыл один адрес Cloudflare или не отвечает DNS, соединение переходит на следующий.
+
+- Адреса установщик спрашивает у `1.1.1.1` и `dns.google` по HTTPS. Если на сервере есть `dig`, то ещё и у DNS-серверов самой зоны.
+- В профиль попадают только адреса из [сетей Cloudflare](https://www.cloudflare.com/ips-v4). Пока облако у A-записи серое, `vless-cf-…` в профиле не будет: иначе там оказался бы IP вашего сервера.
+- Список обновляется при каждой установке, изменении и команде `wired-vpn subscription`. Если подписки нет, хватит `wired-vpn install-vless --yes`: ключи и ссылка останутся прежними. Потом добавьте в Clash новый `clash.yaml`.
+
+DNS в профиле: `1.1.1.1` и `8.8.8.8`, по HTTPS и обычный. Имена российских сайтов идут туда напрямую, остальные через VPN.
 
 ### Три варианта mieru
 
@@ -48,6 +74,33 @@ curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0/instal
 
 У VLESS варианта два: `--exit direct` (так по умолчанию) и `--exit ip2`.
 
+### Подписка: профиль в Clash обновляется сам
+
+Нужен установленный VLESS: файлы отдаются через его домен и Cloudflare.
+
+```sh
+wired-vpn subscription            # создать или обновить, показать адреса
+wired-vpn subscription --rotate   # новый адрес, старый сразу перестаёт работать
+```
+
+То же есть в меню, пункт 6. Команда ничего не спрашивает, поэтому работает и без терминала. Она печатает три строки:
+
+| | |
+|---|---|
+| `https://домен/sub/<токен>/clash.yaml` | профиль для Clash: добавьте его как удалённый |
+| `https://домен/sub/<токен>/vless.txt` | ссылка `vless://` для остальных клиентов |
+| `clash://install-config?url=…` | вставьте в адресную строку браузера, и Clash сам предложит добавить профиль |
+
+Когда вы меняете порт, ключи или добавляете mieru, файлы подписки обновляются сами. Clash Verge Rev скачивает их раз в 12 часов, а сразу — по кнопке обновления у профиля. Адрес остаётся прежним, пока вы не вызовете `--rotate`.
+
+- **Адрес подписки — это пароль.** По нему любой получит ключи от вашего VPN. Не показывайте его на скриншотах и в видео.
+- `--rotate` меняет только адрес. Кто уже скачал профиль, продолжит пользоваться VPN. Чтобы сменить и ключи: `wired-vpn install-vless --rotate`, а для mieru `wired-vpn install-mieru --rotate`.
+- Если установлен mieru, его пароль и IP сервера тоже есть в `clash.yaml`. Cloudflare расшифровывает этот ответ и может их прочитать.
+- Если Cloudflare отвечает 403, выключите для домена Bot Fight Mode и режим Under Attack: Clash не умеет проходить проверку браузера.
+- В cloud-init вывод команд попадает в журнал. Пишите `wired-vpn subscription >/dev/null`, а адреса потом смотрите через `sudo wired-vpn show`.
+
+Токен случайный, 48 знаков. Открываются только эти два файла и только запросом GET, на все остальные адреса сервер отвечает заглушкой. Ответы не кэшируются и закрыты от поисковиков. В журналы установщика и nginx токен не попадает.
+
 ### Без вопросов: панель провайдера и cloud-init
 
 Без терминала установщик ничего не спрашивает и не ждёт ввода. Нужен параметр `--yes`, без него он сразу завершится с ошибкой.
@@ -63,7 +116,7 @@ sudo sh install.sh install-vless --domain vpn.example.com --yes
 ```yaml
 #cloud-config
 runcmd:
-  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0/install.sh && sh /root/wired-install.sh install-mieru --yes
+  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh && sh /root/wired-install.sh install-mieru --yes
 ```
 
 **Скрипт в панели** (Startup script, запускается от root):
@@ -71,7 +124,7 @@ runcmd:
 ```sh
 #!/bin/sh
 set -e
-curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.1.0/install.sh
+curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.0/install.sh
 sh /root/wired-install.sh install-mieru --yes
 ```
 
@@ -111,6 +164,7 @@ sudo sh install.sh install-mieru --yes --exit ip2 --accept-net-change \
 |---|---|
 | `/etc/wired-vpn/client/` | ссылки, `clash.yaml`, `mieru-client.json` |
 | `/etc/wired-vpn/` | настройки и ключи, доступ только у root |
+| `/var/www/wired-sub/<токен>/` | файлы подписки, читает их только nginx |
 | `/var/backups/wired-vpn/` | копии файлов перед каждой установкой |
 | `/var/log/wired-vpn.log` | журнал, паролей в нём нет |
 
@@ -120,7 +174,7 @@ sudo sh install.sh install-mieru --yes --exit ip2 --accept-net-change \
 wired-vpn uninstall
 ```
 
-Можно удалить что-то одно: `wired-vpn uninstall vless` или `mieru`. Вместе с mieru удаляется и WARP, если его ставил установщик: регистрация, пакет, репозиторий и данные. С `--purge` удалятся ещё сертификат, копии и журнал. nginx и certbot остаются, ими могут пользоваться другие сайты. Если `wired-vpn` не запускается, есть `sh uninstall.sh`.
+Можно удалить что-то одно: `wired-vpn uninstall vless` или `mieru`. Вместе с VLESS удаляется и подписка: её адреса в nginx и файлы. Вместе с mieru удаляется и WARP, если его ставил установщик: регистрация, пакет, репозиторий и данные. С `--purge` удалятся ещё сертификат, копии и журнал. nginx и certbot остаются, ими могут пользоваться другие сайты. Если `wired-vpn` не запускается, есть `sh uninstall.sh`.
 
 
 ## Что нужно знать
@@ -137,5 +191,4 @@ wired-vpn uninstall
 bash tests/run.sh         # синтаксис, секреты, конфиги, ссылки
 bash tests/run.sh sums    # обновить SHA256SUMS после правки скриптов
 ```
-
 

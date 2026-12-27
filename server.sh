@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.1.0 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.0 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -7,6 +7,7 @@
 # Меню:            wired-vpn
 # Без вопросов:    wired-vpn install-vless --domain vpn.example.com --yes
 #                  wired-vpn install-mieru --exit direct --yes
+# Подписка:        wired-vpn subscription
 # Все команды:     wired-vpn help
 #
 # Секретов в этом файле нет: ключи и пароли создаются при установке
@@ -18,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.1.0"
+readonly WV_VERSION="0.2.0"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -42,6 +43,9 @@ readonly XRAY_UNIT=/etc/systemd/system/wired-xray.service
 readonly XRAY_WANTS=/etc/systemd/system/multi-user.target.wants/wired-xray.service
 readonly NGX=/etc/nginx/conf.d/wired-vpn.conf
 readonly ACME_ROOT=/var/www/wired-vpn-acme
+readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/clash.yaml и vless.txt
+# Сети Cloudflare, https://www.cloudflare.com/ips-v4
+readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
 readonly LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/wired-vpn-nginx.sh
 readonly CF_INI=$ETC/cloudflare.ini
 readonly MITA_JSON=$ETC/mita.json
@@ -65,6 +69,7 @@ O_EXIT="" O_PORT="" O_SERVER_IP="" O_ENTRY_IP="" O_EXIT_IP="" O_EXIT_GW=""
 O_REPLACE_MITA=0 O_WARP_TOS=0 O_NET_OK=0 O_ROTATE=0 O_PURGE=0
 HAS_TTY=0   # есть ли кому отвечать на вопросы
 LEFTOVERS=0 # при удалении что-то осталось
+PUBLIC_OK=0 # VLESS открывается через Cloudflare, а не только на самом сервере
 CMD=""
 
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
@@ -74,14 +79,127 @@ TX_PATHS=()
 TX_UNDO=()
 
 # ---------- вывод ----------
-if [[ -t 2 ]]; then C_R=$'\e[31m' C_G=$'\e[32m' C_Y=$'\e[33m' C_B=$'\e[1m' C_0=$'\e[0m'; else C_R="" C_G="" C_Y="" C_B="" C_0=""; fi
-log()  { [[ -w $LOG || -w ${LOG%/*} ]] && printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null; return 0; }
-say()  { printf '%s\n' "$*" >&2; }
-step() { printf '%s==>%s %s\n' "$C_B" "$C_0" "$*" >&2; log "== $*"; }
-ok()   { printf '  %s✔%s %s\n' "$C_G" "$C_0" "$*" >&2; log "ok $*"; }
-warn() { printf '  %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; log "warn $*"; }
-bad()  { printf '  %s✘%s %s\n' "$C_R" "$C_0" "$*" >&2; log "bad $*"; }
-err()  { printf '%sОшибка:%s %s\n' "$C_R" "$C_0" "$*" >&2; log "ERROR $*"; }
+# Вид взят из терминала Arch: «::» как у pacman, «==>» и «->» как у makepkg, «[  OK  ]» как при загрузке systemd
+LIVE=0 COLORS=0 # LIVE: вывод идёт на экран, можно рисовать. COLORS: сколько цветов умеет терминал
+if [[ -t 2 && ${TERM:-dumb} != dumb ]]; then
+    LIVE=1
+    case $TERM in
+        *256color* | alacritty | foot* | *kitty | *ghostty) COLORS=256 ;; # последних нет в terminfo на старых серверах
+        *) COLORS=$(tput colors 2>/dev/null) || COLORS=8 ;;
+    esac
+    [[ -z ${NO_COLOR:-} ]] || COLORS=0
+fi
+C_R="" C_G="" C_Y="" C_A="" C_M="" C_B="" C_0="" # ошибка, успех, внимание, акцент, приглушённый, жирный, сброс
+if ((COLORS >= 256)); then C_R=$'\e[38;5;167m' C_G=$'\e[38;5;71m' C_Y=$'\e[38;5;179m' C_A=$'\e[38;5;74m' C_M=$'\e[38;5;245m' C_B=$'\e[1m' C_0=$'\e[0m'
+elif ((COLORS >= 8)); then C_R=$'\e[31m' C_G=$'\e[32m' C_Y=$'\e[33m' C_A=$'\e[36m' C_B=$'\e[1m' C_0=$'\e[0m'; fi
+
+log()   { [[ -w $LOG || -w ${LOG%/*} ]] && printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null; return 0; }
+say()   { printf '%s\n' "$*" >&2; }
+title() { printf '%s::%s %s%s\n' "$C_B$C_A" "$C_0$C_B" "$*" "$C_0" >&2; }
+note()  { printf '  %s->%s %s\n' "$C_B$C_A" "$C_0" "$*" >&2; }
+step()  { printf '%s==>%s %s%s\n' "$C_B$C_G" "$C_0$C_B" "$*" "$C_0" >&2; log "== $*"; }
+ok()    { printf ' [%s  OK  %s] %s\n' "$C_G" "$C_0" "$*" >&2; log "ok $*"; }
+warn()  { printf ' [%s WARN %s] %s\n' "$C_Y" "$C_0" "$*" >&2; log "warn $*"; }
+bad()   { printf ' [%sFAILED%s] %s\n' "$C_R" "$C_0" "$*" >&2; log "bad $*"; }
+err()   { printf '%s==> Ошибка:%s %s\n' "$C_B$C_R" "$C_0" "$*" >&2; log "ERROR $*"; }
+fact()  { local pad="           "; printf ' %s%s%s%s %s\n' "$C_M" "$1" "$C_0" "${pad:${#1}}" "$2" >&2; } # строка «название  значение»
+item()  { printf '  %s%s)%s %s\n' "$C_B$C_A" "$1" "$C_0" "$2" >&2; }
+
+# Pac-Man, как в pacman с опцией ILoveCandy: команда работает дольше секунды — видно, что установка не зависла
+CANDY=""
+candy_start() {
+    ((LIVE)) || return 0
+    (
+        trap - ERR
+        set +eu
+        dots=" o  o  o  o  o  o  o  o " eaten="------------------------" i=0 start=$SECONDS
+        sleep 1
+        while kill -0 "$$" 2>/dev/null; do
+            pos=$((i / 2 % 24)) mouth=C
+            ((i % 4 < 2)) || mouth=c
+            printf '\r  [%s%s%s%s%s] %s с' "${eaten:0:pos}" "$C_B$C_Y" "$mouth" "$C_0" "${dots:pos+1}" "$((SECONDS - start))" >&2
+            i=$((i + 1))
+            sleep 0.12
+        done
+    ) 9>&- </dev/null >/dev/null &
+    CANDY=$!
+}
+candy_stop() {
+    [[ -n $CANDY ]] || return 0
+    kill "$CANDY" 2>/dev/null || true
+    wait "$CANDY" 2>/dev/null || true
+    CANDY=""
+    printf '\r\e[K' >&2
+}
+
+# Кадры из success.txt → строки с цветами. Кадры разделены байтом 1, первый — порядок показа
+art_frames() { # файл высота число_цветов
+    awk -v want="$2" -v colors="$3" '
+        function paint(l) { return l == " " || !(l in pal) ? "" : "\033[" pal[l] "m" }
+        $1 == "size" { on = ($3 == want); w = $2; h = $3; left = 0; next }
+        !on { next }
+        left > 0 {
+            left--; t = substr($0, 1, w); c = substr($0, w + 2, w); gsub(/[^ -~]/, " ", t); s = ""; prev = " "
+            for (i = 1; i <= length(t); i++) {
+                l = substr(c, i, 1); if (l == "") l = " "
+                if (l != prev && l != " ") { s = s paint(l); prev = l }
+                s = s substr(t, i, 1)
+            }
+            printf "%s%s\033[K\n", s, (colors >= 8 ? "\033[0m" : ""); next
+        }
+        $1 == "colors" && colors >= 8 { for (i = 2; i <= NF; i++) { split($i, a, /[=\/]/); pal[a[1]] = colors >= 256 ? "38;5;" (a[2] + 0) : a[3] + 0 } }
+        $1 == "order" { sub(/^order /, ""); order = $0 }
+        $1 == "final" { printf "%s|%d", order, $2 }
+        $1 == "frame" { printf "\001"; left = h }' "$1"
+}
+
+# Установка удалась: 3 секунды анимации. Любая клавиша — пропустить. Нет экрана или он мал — ничего не показываем
+celebrate() {
+    local art=${SELF%/*}/success.txt rows=0 cols=0 w h best=0 i n stop=0 order final
+    local -a frames=() seq=()
+    ((LIVE && HAS_TTY)) && [[ -r $art ]] || return 0
+    read -r rows cols < <(stty size <&3 2>/dev/null) || return 0
+    while read -r _ w h; do
+        if ((h < rows && w < cols && h > best)); then best=$h; fi
+    done < <(grep -E '^size [0-9]+ [0-9]+$' "$art")
+    ((best)) || return 0
+    mapfile -d $'\001' -t frames < <(art_frames "$art" "$best" "$COLORS")
+    order=${frames[0]%|*} final=${frames[0]#*|}
+    for ((i = 0; i < 6; i++)); do read -ra seq <<<"${seq[*]} $order"; done
+    trap 'stop=1' INT
+    printf '\n\e[?25l' >&2
+    for n in "${seq[@]}"; do
+        printf '%s' "${frames[n + 1]}" >&2
+        if read -rsn1 -t 0.07 -u 3; then stop=1; fi
+        printf '\e[%dA\r' "$best" >&2
+        ((!stop)) || break
+    done
+    printf '%s\e[?25h\n' "${frames[final + 1]}" >&2
+    trap on_signal INT
+}
+
+# Шапка меню в духе fastfetch: слева знак, справа то, что сейчас на сервере
+banner() {
+    local i os n
+    local -a mark=('o             o' ' \     o     /' '  \   / \   /' '   \ /   \ /' '    o     o') info=() swatch=(68 25 117 223 255 131 211 71)
+    os=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\).*/\1/p' /etc/os-release 2>/dev/null || true)
+    info=("$C_B$C_A${USER:-root}$C_0@$C_B$C_A${HOSTNAME%%.*}$C_0" "WIRED VPN|$WV_VERSION" "Система|$os"
+        "VLESS|$([[ $(st VLESS) == 1 ]] && st DOMAIN || echo "не установлен")"
+        "mieru|$([[ $(st MIERU) == 1 ]] && echo "порт $(st MIERU_PORT), $(variant_name "$(st MIERU_EXIT)")" || echo "не установлен")"
+        "Подписка|$([[ -n $(st SUB_TOKEN) ]] && echo "включена" || echo "выключена")")
+    say ""
+    for i in "${!info[@]}"; do
+        n="${mark[i]:-}               "
+        printf '  %s%s%s   ' "$C_A" "${n:0:15}" "$C_0" >&2
+        if [[ ${info[i]} == *"|"* ]]; then fact "${info[i]%%|*}" "${info[i]#*|}"; else printf ' %s\n' "${info[i]}" >&2; fi
+    done
+    if ((COLORS >= 256)); then
+        printf '%21s' "" >&2
+        for i in "${swatch[@]}"; do printf '\e[38;5;%dm███' "$i" >&2; done
+        printf '%s\n' "$C_0" >&2
+    fi
+    say ""
+}
 
 # ---------- откат ----------
 tx_begin() {
@@ -163,6 +281,7 @@ on_err() {
 
 on_signal() {
     trap - ERR INT TERM HUP
+    candy_stop
     err "прервано"
     tx_rollback
     exit 130
@@ -181,7 +300,9 @@ on_exit() {
 run() {
     log "+ $*"
     local rc=0
+    candy_start
     "$@" >>"$LOG" 2>&1 || rc=$?
+    candy_stop
     if ((rc)); then
         err "не выполнилось: $*"
         tail -n 12 "$LOG" | sed 's/^/    /' >&2
@@ -259,7 +380,7 @@ ask() {
         return 0
     fi
     while :; do
-        printf '%s%s: ' "$_ask_q" "${_ask_def:+ [$_ask_def]}" >&2
+        printf '%s::%s %s%s: ' "$C_B$C_A" "$C_0" "$_ask_q" "${_ask_def:+ ${C_M}[$_ask_def]$C_0}" >&2
         IFS= read -r _ask_a <&3 || die "ввод прерван"
         _ask_a=${_ask_a//[[:space:]]/}
         # Домен часто вставляют из адресной строки: https://VPN.example.com/
@@ -274,7 +395,7 @@ ask() {
 confirm() {
     local a def=${2:-n}
     if ((YES)); then [[ $def == y ]]; return; fi
-    printf '%s [%s]: ' "$1" "$([[ $def == y ]] && echo 'Y/n' || echo 'y/N')" >&2
+    printf '%s::%s %s %s[%s]%s: ' "$C_B$C_A" "$C_0" "$1" "$C_M" "$([[ $def == y ]] && echo 'Y/n' || echo 'y/N')" "$C_0" >&2
     IFS= read -r a <&3 || return 1
     case ${a:-$def} in y | Y | yes | д | Д | да | Да | ДА) return 0 ;; *) return 1 ;; esac
 }
@@ -303,12 +424,10 @@ choose() {
         _ch_out=$_ch_def
         return 0
     fi
-    printf '%s\n' "$_ch_q" >&2
-    for _ch_i in "${!_ch_vals[@]}"; do
-        printf '  %s) %s\n' "$((_ch_i + 1))" "${_ch_labels[$_ch_i]}" >&2
-    done
+    title "$_ch_q"
+    for _ch_i in "${!_ch_vals[@]}"; do item "$((_ch_i + 1))" "${_ch_labels[$_ch_i]}"; done
     while :; do
-        printf 'Выберите цифру [%s]: ' "$_ch_defnum" >&2
+        printf '%s::%s Выберите цифру %s[%s]%s: ' "$C_B$C_A" "$C_0" "$C_M" "$_ch_defnum" "$C_0" >&2
         IFS= read -r _ch_a <&3 || die "ввод прерван"
         _ch_a=${_ch_a//[[:space:]]/}
         if [[ -z $_ch_a ]]; then _ch_out=${_ch_vals[$((_ch_defnum - 1))]}; return 0; fi
@@ -349,7 +468,9 @@ pkg_installed() { [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) 
 apt_update() {
     local end=$((SECONDS + 300)) tries=3 told=0 out
     while :; do
-        if out=$(apt-get -o APT::Update::Error-Mode=any update 2>&1); then log "ok apt-get update"; return 0; fi
+        candy_start
+        if out=$(apt-get -o APT::Update::Error-Mode=any update 2>&1); then candy_stop; log "ok apt-get update"; return 0; fi
+        candy_stop
         printf '%s\n' "$out" >>"$LOG"
         if [[ $out == *"Could not get lock"* ]] && ((SECONDS < end)); then
             if ((!told)); then told=1; warn "apt занят другой программой (обычно автообновление) — жду до 5 минут"; fi
@@ -466,7 +587,7 @@ fw_note() {
     if out_has '^-P INPUT DROP|-j (DROP|REJECT)' iptables -S INPUT; then
         warn "На сервере свой firewall (не ufw). Откройте в нём: $*"
     fi
-    say "    Если у провайдера есть firewall в панели, откройте там: $*"
+    note "Если у провайдера есть firewall в панели, откройте там: $*"
 }
 
 # ---------- адреса метаданных ----------
@@ -676,7 +797,30 @@ server {
 EOF
 }
 
-render_nginx_https() { # домен путь порт заглушка чужие(none|reject|dummy)
+# Подписка: только два точных адреса, только GET. Токен не должен попасть ни в один журнал nginx
+render_nginx_sub() { # токен
+    local f extra
+    for f in clash.yaml vless.txt; do
+        extra=""
+        # По этим заголовкам Clash сам обновляет профиль раз в 12 часов и знает его имя
+        [[ $f != clash.yaml ]] || extra=$'\n        add_header Profile-Update-Interval 12 always;\n        add_header Content-Disposition "attachment; filename=wired-vpn.yaml" always;'
+        cat <<EOF
+    location = /sub/$1/$f {
+        if (\$request_method != GET) { return 405; }
+        alias $SUB_ROOT/$1/$f;
+        autoindex off;
+        access_log off;
+        error_log /dev/null crit;
+        types { }
+        default_type "text/plain; charset=utf-8";
+        add_header Cache-Control "no-store" always;
+        add_header X-Robots-Tag "noindex, nofollow" always;$extra
+    }
+EOF
+    done
+}
+
+render_nginx_https() { # домен путь порт заглушка чужие(none|reject|dummy) [токен подписки]
     if [[ $5 == dummy ]]; then
         cat <<EOF
 
@@ -728,13 +872,18 @@ server {
         proxy_read_timeout 1h;
         proxy_send_timeout 1h;
     }
+EOF
+    [[ -z ${6:-} ]] || render_nginx_sub "$6"
+    cat <<EOF
     location / { return 302 $4; }
 }
 EOF
 }
 
 apply_nginx() { # читает новый конфиг из stdin
-    if put "$NGX" 0644 root:root; then
+    local mode=0644
+    [[ -z $(st SUB_TOKEN) ]] || mode=0600 # внутри токен подписки, другим пользователям сервера он не нужен
+    if put "$NGX" "$mode" root:root; then
         run nginx -t || die "nginx не принял конфиг"
         run systemctl reload-or-restart nginx
         sleep 0.5
@@ -784,7 +933,9 @@ EOF
     step "Получаю сертификат Let's Encrypt для $d"
     if [[ $3 == http ]]; then
         # Не ломаем уже рабочий 443: на время выпуска нужен только блок порта 80
-        [[ -f $NGX ]] || apply_nginx <"$ETC/nginx-http.tmp"
+        if [[ ! -f $NGX ]]; then apply_nginx <"$ETC/nginx-http.tmp"
+        # Меняется домен: прежний пока работает, а новому добавляем порт 80 рядом
+        elif ! grep -qxF "    server_name $d;" "$NGX"; then apply_nginx < <(cat "$NGX" "$ETC/nginx-http.tmp"); fi
         token=$(openssl rand -hex 12)
         probe=$ACME_ROOT/.well-known/acme-challenge/wired-$token
         printf '%s' "$token" >"$probe"
@@ -845,14 +996,14 @@ check_vless_public() { # домен путь — подсказки, не оши
     if [[ -z $code ]]; then warn "https://$1 пока не открывается. Проверьте A-запись в Cloudflare (обновление DNS — до нескольких минут)."; return 0; fi
     if ! grep -qi '^cf-ray:' <<<"$h"; then warn "Домен отвечает мимо Cloudflare. Включите оранжевое облако (Proxied) у A-записи."; return 0; fi
     case $code in
-        302) ;;
+        302) PUBLIC_OK=1 ;;
         521 | 522 | 523) warn "Cloudflare не достучался до сервера (ошибка $code): откройте порт 443, проверьте IP в A-записи."; return 0 ;;
         525 | 526) warn "Cloudflare не принял сертификат сервера (ошибка $code). Режим SSL должен быть Full (strict)."; return 0 ;;
         *) warn "Через Cloudflare пришёл ответ $code, а ожидался 302."; return 0 ;;
     esac
     c=$(ws_code "$1" "$2")
     if [[ $c == 101 ]]; then ok "Через Cloudflare всё работает (заглушка и WebSocket)"
-    else warn "Сайт через Cloudflare открывается, а WebSocket — нет (код $c). Включите Network → WebSockets в Cloudflare."; fi
+    else PUBLIC_OK=0; warn "Сайт через Cloudflare открывается, а WebSocket — нет (код $c). Включите Network → WebSockets в Cloudflare."; fi
 }
 
 # ---------- второй IP ----------
@@ -1250,34 +1401,66 @@ rules:
 EOF
 }
 
-render_clash() { # vless(0|1) mieru(0|1)
-    local names=()
-    cat <<'EOF'
-# Clash Verge Rev (ядро mihomo). Создано WIRED VPN. Внутри пароль — никому не показывайте.
-ipv6: false
+is_cf_ip() { # адрес из сетей Cloudflare?
+    is_ipv4 "$1" || return 1
+    local a b c d len ip net
+    IFS=. read -r a b c d <<<"$1"
+    ip=$((10#$a << 24 | 10#$b << 16 | 10#$c << 8 | 10#$d))
+    for net in $CF_NETS; do
+        IFS=./ read -r a b c d len <<<"$net"
+        (((ip ^ (a << 24 | b << 16 | c << 8 | d)) >> (32 - len))) || return 0
+    done
+    return 1
+}
 
-# Без этого блока имена сайтов уходят в DNS провайдера
-dns:
-  enable: true
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-filter: ["*.lan", "*.local", "+.ru", "+.su", "+.xn--p1ai", "+.ntp.org", "time.windows.com"]
-  default-nameserver: [77.88.8.8, 1.1.1.1]
-  proxy-server-nameserver: [77.88.8.8, 1.1.1.1]
-  direct-nameserver: [77.88.8.8, 77.88.8.1]
-  nameserver: ["https://1.1.1.1/dns-query#PROXY", "https://8.8.8.8/dns-query#PROXY"]
-  nameserver-policy:
-    "geosite:category-ru": [77.88.8.8, 77.88.8.1]
-    "+.ru,+.su,+.xn--p1ai": [77.88.8.8, 77.88.8.1]
+doh_a() { # адрес_DoH домен [параметры curl...] — IPv4 домена
+    local url=$1 d=$2
+    shift 2
+    curl -fsS -m 6 "$@" -H 'accept: application/dns-json' "$url?name=$d&type=A" 2>/dev/null |
+        grep -oE '"data":[[:space:]]*"[0-9.]+"' | grep -oE '[0-9.]+' || true
+}
 
-proxies:
-EOF
-    if (($1)); then
-        names+=(vless-ws)
-        cat <<EOF
-  - name: vless-ws
+zone_a() { # домен — то же у DNS-серверов самой зоны. Только если на сервере есть dig
+    command -v dig >/dev/null || return 0
+    local z=$1 ns="" s
+    while [[ $z == *.* && -z $ns ]]; do
+        ns=$(dig +short +time=2 +tries=1 NS "$z" @1.1.1.1 2>/dev/null | grep -iE '^[a-z0-9.-]+\.cloudflare\.com\.$' | sed 2q || true)
+        z=${z#*.}
+    done
+    for s in $ns; do dig +short +time=2 +tries=1 A "$1" "@$s" 2>/dev/null | grep -E '^[0-9.]+$' || true; done
+}
+
+# Спрашиваем мимо DNS самого сервера: у него в кэше может быть старая запись
+domain_ips() { # домен — все его IPv4 без повторов, порядок всегда один
+    {
+        doh_a https://1.1.1.1/dns-query "$1" &
+        doh_a https://dns.google/resolve "$1" --resolve dns.google:443:8.8.8.8 &
+        zone_a "$1" &
+        wait
+    } | sort -uV
+}
+
+# Адреса Cloudflare для профиля Clash. Всё остальное отбрасываем: без оранжевого облака домен
+# указывает на сам сервер, а его адреса в профиле VLESS быть не должно
+cf_refresh() {
+    local d ip got="" all=()
+    d=$(st DOMAIN)
+    mapfile -t all < <(domain_ips "$d")
+    for ip in "${all[@]}"; do if is_cf_ip "$ip"; then got+="${got:+ }$ip"; fi; done
+    if ((${#all[@]} == 0)) && [[ -n $(st CF_IPS) ]]; then
+        warn "DNS не ответил, в профиле Clash остались прежние адреса Cloudflare"
+        return 0
+    fi
+    ST[CF_IPS]=$got
+    if [[ -n $got ]]; then ok "Адреса Cloudflare в профиле Clash: ${got// /, }"
+    else warn "У $d пока нет адресов Cloudflare, в профиле Clash только сам домен. Включите оранжевое облако и повторите: wired-vpn install-vless --yes"; fi
+}
+
+clash_vless() { # имя адрес
+    cat <<EOF
+  - name: $1
     type: vless
-    server: $(st DOMAIN)
+    server: $2
     port: 443
     uuid: $(st VLESS_UUID)
     network: ws
@@ -1291,6 +1474,40 @@ EOF
       headers:
         Host: $(st DOMAIN)
 EOF
+}
+
+render_clash() { # vless(0|1) mieru(0|1)
+    local names=() ip list
+    # Напрямую, мимо VPN. Первым отвечает DoH или обычный DNS: если провайдер закрыл одно, работает другое
+    local dns='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
+    cat <<EOF
+# Clash Verge Rev (ядро mihomo). Создано WIRED VPN. Внутри пароль — никому не показывайте.
+ipv6: false
+
+# Без этого блока имена сайтов уходят в DNS провайдера
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-filter: ["*.lan", "*.local", "+.ru", "+.su", "+.xn--p1ai", "+.ntp.org", "time.windows.com"]
+  default-nameserver: [1.1.1.1, 8.8.8.8]
+  proxy-server-nameserver: $dns
+  direct-nameserver: $dns
+  nameserver: ["https://1.1.1.1/dns-query#PROXY", "https://8.8.8.8/dns-query#PROXY"]
+  nameserver-policy:
+    "geosite:category-ru": $dns
+    "+.ru,+.su,+.xn--p1ai": $dns
+
+proxies:
+EOF
+    if (($1)); then
+        names+=(vless-ws)
+        clash_vless vless-ws "$(st DOMAIN)"
+        # Те же настройки, но адрес уже известен: работают, когда закрыт один из адресов или не отвечает DNS
+        for ip in $(st CF_IPS); do
+            names+=("vless-cf-${#names[@]}")
+            clash_vless "${names[-1]}" "$ip"
+        done
     fi
     if (($2)); then
         names+=(mieru)
@@ -1308,8 +1525,9 @@ EOF
 EOF
     fi
     printf '\nproxy-groups:\n  - name: PROXY\n'
-    if ((${#names[@]} == 2)); then
-        printf '    type: fallback\n    proxies: [vless-ws, mieru]\n    url: https://www.gstatic.com/generate_204\n    interval: 60\n\n'
+    if ((${#names[@]} > 1)); then
+        printf -v list '%s, ' "${names[@]}"
+        printf '    type: fallback\n    proxies: [%s]\n    url: https://www.gstatic.com/generate_204\n    interval: 30\n\n' "${list%, }"
     else
         printf '    type: select\n    proxies: [%s, DIRECT]\n\n' "${names[0]}"
     fi
@@ -1358,36 +1576,118 @@ EOF
 
 write_client_files() {
     local v=0 m=0 f
+    [[ $(st VLESS) != 1 ]] || cf_refresh
     for f in vless.txt mieru.txt mieru-client.json clash.yaml; do tx_save "$CLIENT/$f"; done
     rm -f "$CLIENT"/{vless.txt,mieru.txt,mieru-client.json,clash.yaml}
     [[ $(st VLESS) != 1 ]] || { v=1; vless_link >"$CLIENT/vless.txt"; }
     [[ $(st MIERU) != 1 ]] || { m=1; mieru_link >"$CLIENT/mieru.txt"; render_mieru_client >"$CLIENT/mieru-client.json"; }
     ((v + m == 0)) || render_clash "$v" "$m" >"$CLIENT/clash.yaml"
+    [[ -z $(st SUB_TOKEN) ]] || tx_undo sub_resync
+    sub_sync || die "не записались файлы подписки в $SUB_ROOT (место на диске?)"
+}
+
+# ---------- подписка ----------
+# Клиент сам скачивает свежий профиль по секретному адресу на домене VLESS. Токен = доступ к VPN, поэтому его
+# нет в нашем журнале, в журналах nginx и в списке процессов
+is_token() { [[ $1 =~ ^[0-9a-f]{48}$ ]]; }
+sub_url()  { printf 'https://%s/sub/%s/%s' "$(st DOMAIN)" "${2:-$(st SUB_TOKEN)}" "$1"; } # файл [токен]
+sub_link() { # ссылка, которая сразу открывает Clash
+    local u
+    u=$(sub_url clash.yaml)
+    u=${u//:/%3A}
+    printf 'clash://install-config?url=%s' "${u//\//%2F}"
+}
+
+nginx_group() { # группа, от которой работает nginx
+    local u="" g=""
+    read -r u g < <(nginx -T 2>/dev/null | sed -nE 's/^[[:space:]]*user[[:space:]]+([^;]+);.*/\1/p') || true
+    u=${u:-www-data}
+    printf '%s' "${g:-$(id -gn "$u" 2>/dev/null || echo www-data)}"
+}
+
+# Привести $SUB_ROOT к текущему состоянию: один токен — одна папка. Нет подписки — нет и папок
+sub_sync() {
+    local t g f
+    t=$(st SUB_TOKEN)
+    if [[ $(st VLESS) != 1 ]] || ! is_token "$t"; then rm -rf -- "$SUB_ROOT"; return 0; fi
+    g=$(nginx_group)
+    # nginx может открыть файл по адресу, но список папок не прочитает никто, кроме root
+    install -d -m 0710 -o root -g "$g" "$SUB_ROOT" "$SUB_ROOT/$t" 2>/dev/null || return 1
+    for f in clash.yaml vless.txt; do
+        install -m 0640 -o root -g "$g" "$CLIENT/$f" "$SUB_ROOT/$t/$f.new" 2>/dev/null || return 1
+        mv -f "$SUB_ROOT/$t/$f.new" "$SUB_ROOT/$t/$f" 2>/dev/null || return 1
+    done
+    find "$SUB_ROOT" -mindepth 1 -maxdepth 1 ! -name "$t" -exec rm -rf -- {} + 2>/dev/null
+}
+sub_resync() { state_load; sub_sync; } # для отката: состояние и файлы клиентов уже вернулись
+
+sub_get() { # файл токен [параметры curl...] — адрес идёт через stdin, иначе токен виден в списке процессов
+    local u
+    u=$(sub_url "$1" "$2")
+    shift 2
+    curl -s "$@" -K - <<<"url = \"$u\"" 2>/dev/null || true
+}
+
+check_sub_local() {
+    local r=(-k -m 8 --resolve "$(st DOMAIN):443:127.0.0.1") f i good
+    for f in clash.yaml vless.txt; do
+        good=0
+        for ((i = 0; i < 10; i++)); do # nginx перечитывает настройки не мгновенно
+            if cmp -s "$CLIENT/$f" <(sub_get "$f" "$(st SUB_TOKEN)" "${r[@]}"); then good=1; break; fi
+            sleep 0.3
+        done
+        ((good)) || { bad "nginx не отдаёт файл подписки $f"; return 1; }
+    done
+    ok "Подписка отдаётся (clash.yaml и vless.txt)"
+}
+
+check_sub_public() { # подсказки, не ошибка
+    local c
+    c=$(sub_get clash.yaml "$(st SUB_TOKEN)" -m 15 -o /dev/null -w '%{http_code}')
+    case $c in
+        200) ok "Подписка открывается через Cloudflare" ;;
+        403 | 429 | 503) warn "Cloudflare не пропустил запрос к подписке (код $c). Clash тоже не скачает: отключите для домена Bot Fight Mode и режим Under Attack." ;;
+        *) warn "Подписка пока не открывается через Cloudflare (код ${c:-нет}). Что не так: wired-vpn status" ;;
+    esac
+}
+
+show_subscription() {
+    title "Подписка — профиль в Clash обновляется сам"
+    sub_url clash.yaml; echo
+    note "то же для клиентов, которым нужна ссылка vless://"
+    sub_url vless.txt; echo
+    note "добавить в Clash одним нажатием: вставьте в адресную строку браузера"
+    sub_link; echo
+    warn "Кто знает эти адреса, тот пользуется вашим VPN. Сменить: wired-vpn subscription --rotate"
 }
 
 # Оставить копию скрипта, чтобы потом работала команда wired-vpn
 persist_self() {
     install -d -m 0755 "$LIB"
-    [[ $SELF == "$LIB/server.sh" ]] || install -m 0755 "$SELF" "$LIB/server.sh"
+    if [[ $SELF != "$LIB/server.sh" ]]; then
+        install -m 0755 "$SELF" "$LIB/server.sh"
+        [[ ! -f ${SELF%/*}/success.txt ]] || install -m 0644 "${SELF%/*}/success.txt" "$LIB/success.txt"
+    fi
     ln -sfn "$LIB/server.sh" /usr/local/sbin/wired-vpn
 }
 
 # ---------- команды ----------
 cmd_install_vless() {
-    local domain email cert decoy xport uuid path through="" exit_mode strangers=none
+    local domain email cert decoy xport uuid path through="" exit_mode strangers=none was
     preflight
     say ""
-    say "${C_B}VLESS + WebSocket + TLS через Cloudflare${C_0}"
+    title "VLESS + WebSocket + TLS через Cloudflare"
     say "До установки в Cloudflare должно быть:"
-    say "  • A-запись поддомена → IP этого сервера, облако оранжевое (Proxied)"
-    say "  • SSL/TLS → режим Full (strict)"
-    say "  • Network → WebSockets включены"
+    note "A-запись поддомена → IP этого сервера, облако оранжевое (Proxied)"
+    note "SSL/TLS → режим Full (strict)"
+    note "Network → WebSockets включены"
     say ""
     say "Enter — согласиться со значением в [скобках]. В вопросах с вариантами введите цифру."
     say ""
     O_DOMAIN=${O_DOMAIN,,}
     ask O_DOMAIN "Домен для VLESS (например, test.example.com)" "$(st DOMAIN)" is_domain
     domain=$O_DOMAIN
+    was=$(st DOMAIN)
     preflight_nginx "$domain"
     ask O_EMAIL "Email для Let's Encrypt (Enter или - — без почты)" "$(st LE_EMAIL -)" is_email
     email=$O_EMAIL
@@ -1414,7 +1714,10 @@ cmd_install_vless() {
     fi
 
     say ""
-    say "Домен: $domain   Выход: $exit_mode   Заглушка: $decoy"
+    fact "Домен" "$domain"
+    fact "Выход" "$exit_mode"
+    fact "Заглушка" "$decoy"
+    say ""
     confirm "Начать установку?" y || { say "Отменено, ничего не изменено."; return 0; }
 
     ensure_dirs
@@ -1446,11 +1749,12 @@ cmd_install_vless() {
             [[ -f $ETC/dummy.crt ]] || run openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=localhost" -keyout "$ETC/dummy.key" -out "$ETC/dummy.crt"
         fi
     fi
-    { render_nginx_http "$domain"; render_nginx_https "$domain" "$path" "$xport" "$decoy" "$strangers"; } >"$ETC/nginx.tmp"
+    { render_nginx_http "$domain"; render_nginx_https "$domain" "$path" "$xport" "$decoy" "$strangers" "$(st SUB_TOKEN)"; } >"$ETC/nginx.tmp"
     apply_nginx <"$ETC/nginx.tmp"
     rm -f "$ETC/nginx.tmp"
     check_vless_local "$domain" "$path" || die "проверка на сервере не прошла"
 
+    [[ $was == "$domain" ]] || unset 'ST[CF_IPS]' # адреса были от другого домена
     ST[VLESS]=1 ST[DOMAIN]=$domain ST[LE_EMAIL]=$email ST[CERT_METHOD]=$cert ST[DECOY]=$decoy
     ST[XRAY_PORT]=$xport ST[VLESS_UUID]=$uuid ST[WS_PATH]=$path ST[VLESS_EXIT]=$exit_mode
     write_client_files
@@ -1458,10 +1762,53 @@ cmd_install_vless() {
     persist_self
     tx_commit
     check_vless_public "$domain" "$path"
+    # Пока домен не открывается снаружи, радоваться рано: пусть на экране останется подсказка
+    ((!PUBLIC_OK)) || celebrate
     fw_note "443/tcp и 80/tcp"
     say ""
-    ok "${C_B}VLESS установлен${C_0}"
+    ok "VLESS установлен"
+    if [[ -n $was && $was != "$domain" ]]; then
+        warn "Домен сменился. Ссылки и адрес подписки с $was больше не работают, добавьте в клиенты новые"
+        note "Сертификат $was оставлен (удалить: certbot delete --cert-name $was)"
+    fi
+    if [[ -z $(st SUB_TOKEN) ]]; then note "Чтобы профиль в Clash обновлялся сам: wired-vpn subscription"
+    elif ((O_ROTATE)); then note "Адрес подписки прежний: клиенты сами получат новые ключи. Сменить и его: wired-vpn subscription --rotate"; fi
     show_after_install
+}
+
+cmd_subscription() { # создать или обновить подписку, --rotate — новый адрес
+    local token old strangers=none backup
+    [[ $(st VLESS) == 1 ]] || die "подписка работает через домен VLESS. Сначала установите его: wired-vpn install-vless"
+    nginx -t >>"$LOG" 2>&1 || die "в настройках nginx ошибка. Сначала исправьте: nginx -t"
+    old=$(st SUB_TOKEN)
+    token=$old
+    tx_begin subscription
+    if ((O_ROTATE)) || ! is_token "$token"; then token=$(openssl rand -hex 24); fi
+    is_token "$token" || die "не получилось создать токен"
+    ST[SUB_TOKEN]=$token
+    step "$( ((O_ROTATE)) && echo "Меняю адрес подписки" || echo "Обновляю подписку")"
+    write_client_files
+    # Блок «чужое имя» оставляем таким, какой он сейчас: чужие сайты могли появиться уже после установки
+    case $(cat "$NGX" 2>/dev/null) in *ssl_reject_handshake*) strangers=reject ;; *"$ETC/dummy.crt"*) strangers=dummy ;; esac
+    tx_undo resync_nginx
+    { render_nginx_http "$(st DOMAIN)"
+      render_nginx_https "$(st DOMAIN)" "$(st WS_PATH)" "$(st XRAY_PORT)" "$(st DECOY)" "$strangers" "$token"; } >"$ETC/nginx.tmp"
+    apply_nginx <"$ETC/nginx.tmp"
+    rm -f "$ETC/nginx.tmp"
+    check_sub_local || die "проверка подписки на сервере не прошла"
+    if [[ -n $old && $old != "$token" ]]; then
+        [[ $(sub_get clash.yaml "$old" -k -m 8 --resolve "$(st DOMAIN):443:127.0.0.1" -o /dev/null -w '%{http_code}') != 200 ]] || die "старый адрес всё ещё открывается"
+        ok "Старый адрес больше не работает"
+    fi
+    state_save
+    persist_self
+    # Копия нужна была только для отката: внутри неё старый токен
+    backup=$TX_DIR TX_DIR=""
+    rm -rf -- "${backup:?}"
+    tx_commit
+    check_sub_public
+    say ""
+    show_subscription
 }
 
 variant_name() { case $1 in warp) echo "с WARP" ;; ip2) echo "с двумя IP" ;; *) echo "обычная" ;; esac; }
@@ -1470,9 +1817,9 @@ choose_variant() { # три варианта установки mieru → O_EXIT
     local pick="" now=1
     if [[ -z $O_EXIT ]] && ((!YES)); then
         case $(st MIERU_EXIT) in warp) now=2 ;; ip2) now=3 ;; esac
-        say "  1) Обычная установка — сайты видят IP сервера"
-        say "  2) С WARP — сайты видят адрес Cloudflare"
-        say "  3) С двумя IP — клиенты подключаются к первому, сайты видят второй"
+        item 1 "Обычная установка — сайты видят IP сервера"
+        item 2 "С WARP — сайты видят адрес Cloudflare"
+        item 3 "С двумя IP — клиенты подключаются к первому, сайты видят второй"
         ask pick "Выберите цифру" "$now" is_variant
         case $pick in 1) O_EXIT=direct ;; 2) O_EXIT=warp ;; 3) O_EXIT=ip2 ;; esac
     fi
@@ -1483,11 +1830,11 @@ cmd_install_mieru() {
     local port exit_mode pub user pass own warp_port foreign=0 src p
     preflight
     say ""
-    say "${C_B}mieru (сервер mita)${C_0}"
+    title "mieru (сервер mita)"
     if command -v mita >/dev/null && [[ $(st MIERU) != 1 ]]; then
         foreign=1
         warn "На сервере уже есть mita, настроенная не этим установщиком."
-        say "    Её пользователи и порты будут заменены. Копия останется, при удалении всё вернётся."
+        note "Её пользователи и порты будут заменены. Копия останется, при удалении всё вернётся."
         ((O_REPLACE_MITA)) || confirm "Заменить настройки mita?" n || { ((YES)) && die "добавьте --replace-mita, если согласны заменить"; say "Отменено."; return 0; }
     fi
     choose_variant
@@ -1516,7 +1863,9 @@ cmd_install_mieru() {
     is_ipv4 "$O_SERVER_IP" || die "неправильный --server-ip"
 
     say ""
-    say "Сервер: $O_SERVER_IP:$port   Вариант: $(variant_name "$exit_mode")"
+    fact "Сервер" "$O_SERVER_IP:$port"
+    fact "Вариант" "$(variant_name "$exit_mode")"
+    say ""
     confirm "Начать установку?" y || { say "Отменено, ничего не изменено."; return 0; }
 
     ensure_dirs
@@ -1574,9 +1923,10 @@ cmd_install_mieru() {
     persist_self
     tx_commit
     if [[ $exit_mode != warp && $(st WARP_OURS) == 1 ]]; then warp disconnect >>"$LOG" 2>&1 || true; fi
+    celebrate
     fw_note "$port/tcp и $port/udp"
     say ""
-    ok "${C_B}mieru установлен${C_0}"
+    ok "mieru установлен"
     show_after_install
 }
 
@@ -1595,29 +1945,30 @@ cmd_show() {
     say ""
     if [[ -f $CLIENT/vless.txt ]]; then
         shown=1
-        say "${C_B}VLESS — ссылка для телефона и Clash:${C_0}"
+        title "VLESS — ссылка для телефона и Clash:"
         cat "$CLIENT/vless.txt"
         say ""
     fi
     if [[ -f $CLIENT/mieru.txt ]]; then
         shown=1
-        say "${C_B}mieru — ссылка для клиентов:${C_0}"
+        title "mieru — ссылка для клиентов:"
         cat "$CLIENT/mieru.txt"
         say ""
     fi
     if ((!shown)); then say "Пока ничего не установлено."; return 0; fi
-    say "Файлы на сервере (внутри пароли — не публикуйте):"
-    say "  $CLIENT/clash.yaml          профиль Clash Verge Rev"
-    [[ ! -f $CLIENT/mieru-client.json ]] || say "  $CLIENT/mieru-client.json   конфиг mieru.exe / mieru"
+    if [[ $(st VLESS) == 1 && -n $(st SUB_TOKEN) ]]; then show_subscription; say ""; fi
+    title "Файлы на сервере (внутри пароли — не публикуйте):"
+    note "$CLIENT/clash.yaml          профиль Clash Verge Rev"
+    [[ ! -f $CLIENT/mieru-client.json ]] || note "$CLIENT/mieru-client.json   конфиг mieru.exe / mieru"
 }
 
 cmd_status() {
     local d days fails=0 t port
     say ""
-    say "${C_B}Состояние WIRED VPN $WV_VERSION${C_0}"
+    title "Состояние WIRED VPN $WV_VERSION"
     if [[ $(st VLESS) == 1 ]]; then
         d=$(st DOMAIN)
-        say "VLESS ($d)"
+        note "VLESS ($d)"
         if systemctl is-active -q wired-xray; then ok "Xray работает"; else bad "Xray не работает: journalctl -u wired-xray -n 50"; fails=1; fi
         if systemctl is-active -q nginx; then ok "nginx работает"; else bad "nginx не работает: journalctl -u nginx -n 50"; fails=1; fi
         if [[ -f /etc/letsencrypt/live/$d/fullchain.pem ]]; then
@@ -1626,11 +1977,12 @@ cmd_status() {
         else bad "Нет сертификата"; fails=1; fi
         check_vless_local "$d" "$(st WS_PATH)" || fails=1
         check_vless_public "$d" "$(st WS_PATH)"
+        if [[ -n $(st SUB_TOKEN) ]]; then check_sub_local || fails=1; fi
         check_meta wired-xray
     fi
     if [[ $(st MIERU) == 1 ]]; then
         port=$(st MIERU_PORT)
-        say "mieru (порт $port, установка: $(variant_name "$(st MIERU_EXIT)"))"
+        note "mieru (порт $port, установка: $(variant_name "$(st MIERU_EXIT)"))"
         if mita_running; then ok "mita работает"; else bad "mita не работает: journalctl -u mita -n 50"; fails=1; fi
         if wait_port t "$port" 1 && wait_port u "$port" 1; then ok "Порт $port слушается (TCP и UDP)"; else bad "Порт $port не слушается"; fails=1; fi
         if [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; then ok "Часы синхронизированы"; else warn "Часы не синхронизированы (timedatectl)"; fi
@@ -1661,7 +2013,9 @@ remove_vless() {
     tx_save "$NGX" "$XRAY_UNIT" "$XRAY_WANTS" "$XRAY_JSON" "$LE_HOOK"
     tx_undo resync_nginx
     tx_undo resync_xray
+    tx_undo sub_resync
     systemctl disable --now wired-xray >>"$LOG" 2>&1 || true
+    rm -rf -- "$SUB_ROOT"
     rm -f "$NGX" "$XRAY_UNIT" "$XRAY_JSON" "$LE_HOOK" "$ETC"/dummy.{crt,key}
     run systemctl daemon-reload
     if nginx -t >>"$LOG" 2>&1; then run systemctl reload-or-restart nginx; else warn "В чужих настройках nginx ошибка, не перезапускаю: nginx -t"; fi
@@ -1674,7 +2028,7 @@ remove_vless() {
         say "  Сертификат $d оставлен (удалить: certbot delete --cert-name $d)"
     fi
     fw_revoke 80/tcp 443/tcp
-    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]'
+    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]'
     ok "VLESS удалён. Пакеты nginx и certbot оставлены: ими могут пользоваться другие сайты."
 }
 
@@ -1727,13 +2081,13 @@ cmd_uninstall() { # vless|mieru|all
     tx_commit
     if [[ $(st VLESS)$(st MIERU) != *1* ]]; then
         remove_own_dirs
-        ((LEFTOVERS)) || printf '  %s✔%s WIRED VPN удалён полностью\n' "$C_G" "$C_0" >&2
+        ((LEFTOVERS)) || printf ' [%s  OK  %s] WIRED VPN удалён полностью\n' "$C_G" "$C_0" >&2
     fi
     if ((LEFTOVERS)); then err "удалено не всё, смотрите сообщения выше"; exit 1; fi
 }
 
 remove_own_dirs() {
-    rm -rf "$ETC" "$LIB"
+    rm -rf "$ETC" "$LIB" "$SUB_ROOT"
     rm -f /usr/local/sbin/wired-vpn
     userdel "$RUN_USER" >>"$LOG" 2>&1 || true
     if ((O_PURGE)); then rm -rf "$BACKUPS" "$LOG"
@@ -1746,25 +2100,21 @@ preflight() {
     command -v curl >/dev/null || apt_install curl ca-certificates
 }
 
-pause() { printf '\nEnter — назад в меню ' >&2; read -r _ <&3 || exit 0; }
+pause() { printf '\n%s::%s Enter — назад в меню ' "$C_B$C_A" "$C_0" >&2; read -r _ <&3 || exit 0; }
 
 cmd_menu() {
     local c
     while :; do
         state_load
-        say ""
-        say "${C_B}┌──────────────────────────────────────────────┐${C_0}"
-        say "${C_B}│  WIRED VPN $WV_VERSION                             │${C_0}"
-        say "${C_B}└──────────────────────────────────────────────┘${C_0}"
-        say "  VLESS: $([[ $(st VLESS) == 1 ]] && echo "установлен ($(st DOMAIN))" || echo "нет")    mieru: $([[ $(st MIERU) == 1 ]] && echo "установлен ($(variant_name "$(st MIERU_EXIT)"))" || echo "нет")"
-        say ""
-        say "  1) VLESS через Cloudflare: установить или изменить"
-        say "  2) mieru: установить или изменить (обычная, с WARP, с двумя IP)"
-        say "  3) Показать ссылки и файлы для клиентов"
-        say "  4) Проверить, всё ли работает"
-        say "  5) Удалить"
-        say "  0) Выход"
-        printf 'Выберите пункт: ' >&2
+        banner
+        item 1 "VLESS через Cloudflare: установить или изменить"
+        item 2 "mieru: установить или изменить (обычная, с WARP, с двумя IP)"
+        item 3 "Показать ссылки и файлы для клиентов"
+        item 4 "Проверить, всё ли работает"
+        item 5 "Удалить"
+        item 6 "Подписка: профиль в Clash обновляется сам"
+        item 0 "Выход"
+        printf '\n%s::%s Выберите пункт: ' "$C_B$C_A" "$C_0" >&2
         IFS= read -r c <&3 || return 0
         # Каждое действие — отдельный процесс: ошибка возвращает в меню, а не закрывает его
         case $c in
@@ -1773,12 +2123,23 @@ cmd_menu() {
             3) cmd_show; pause ;;
             4) bash "$SELF" status <&3 || true; pause ;;
             5)
-                printf 'Что удалить: 1) VLESS  2) mieru  3) всё  0) назад: ' >&2
+                printf '%s::%s Что удалить: 1) VLESS  2) mieru  3) всё  0) назад: ' "$C_B$C_A" "$C_0" >&2
                 IFS= read -r c <&3 || return 0
                 case $c in 1) c=vless ;; 2) c=mieru ;; 3) c=all ;; *) continue ;; esac
                 bash "$SELF" uninstall "$c" <&3 || true
                 [[ -f $SELF ]] || return 0
                 pause
+                ;;
+            6)
+                c=1
+                if [[ -n $(st SUB_TOKEN) ]]; then
+                    printf '%s::%s Подписка: 1) показать и обновить  2) сменить адрес  0) назад: ' "$C_B$C_A" "$C_0" >&2
+                    IFS= read -r c <&3 || return 0
+                fi
+                case $c in
+                    1) bash "$SELF" subscription <&3 || true; pause ;;
+                    2) bash "$SELF" subscription --rotate <&3 || true; pause ;;
+                esac
                 ;;
             0 | q) return 0 ;;
             *) warn "Нет такого пункта" ;;
@@ -1795,7 +2156,9 @@ wired-vpn install-mieru [...]    mieru (mita), три варианта:
     --exit warp                    с WARP, сайты видят адрес Cloudflare
     --exit ip2                     с двумя IP, сайты видят второй
 wired-vpn show                   ссылки и файлы для клиентов
-wired-vpn status                 проверка
+wired-vpn subscription           подписка для Clash: создать, обновить, показать адреса (нужен VLESS)
+    --rotate                       новый адрес, старый перестанет работать
+wired-vpn status                проверка
 wired-vpn uninstall [vless|mieru|all] [--purge]
 
 Общие параметры:
@@ -1855,11 +2218,12 @@ main() {
     open_tty
     case $cmd in
         menu) ((HAS_TTY)) || die "меню работает только в терминале. Без вопросов: install-mieru --yes или install-vless --domain ДОМЕН --yes" ;;
-        install-vless | install-mieru | uninstall)
+        install-vless | install-mieru | uninstall | subscription)
             CMD=$cmd
             trap on_exit EXIT
             log "=== $CMD: начало, версия $WV_VERSION$( ((HAS_TTY)) || echo ", без терминала")"
-            ((HAS_TTY || YES)) || die "нет терминала, отвечать на вопросы некому. Добавьте --yes и нужные параметры (список: help)"
+            # subscription вопросов не задаёт, поэтому работает и без --yes
+            [[ $CMD == subscription ]] || ((HAS_TTY || YES)) || die "нет терминала, отвечать на вопросы некому. Добавьте --yes и нужные параметры (список: help)"
             exec 9>/run/wired-vpn.lock
             flock -n 9 || die "установщик уже запущен в другом окне"
             ;;
@@ -1870,6 +2234,7 @@ main() {
         install-vless) cmd_install_vless ;;
         install-mieru) cmd_install_mieru ;;
         show) cmd_show ;;
+        subscription) cmd_subscription ;;
         status) trap - ERR; cmd_status ;;
         uninstall) cmd_uninstall "${ARGS[1]:-all}" ;;
         *) die "неизвестная команда «$cmd». Справка: wired-vpn help" ;;
