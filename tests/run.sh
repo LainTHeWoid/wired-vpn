@@ -5,9 +5,10 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
-SCRIPTS=(install.sh server.sh uninstall.sh)
+SCRIPTS=(install.sh server.sh uninstall.sh client/cf-probe.sh)
+PS1=client/cf-probe.ps1
 if [[ ${1:-} == sums ]]; then
-    sha256sum "${SCRIPTS[@]}" success.txt >SHA256SUMS
+    sha256sum "${SCRIPTS[@]}" $PS1 success.txt >SHA256SUMS
     echo "SHA256SUMS обновлён"
     exit 0
 fi
@@ -29,10 +30,10 @@ trap 'rm -rf "$T"' EXIT
 echo "Синтаксис"
 if command -v dash >/dev/null; then SH=dash; else SH="sh"; fi
 t "server.sh" bash -n server.sh
-for f in install.sh uninstall.sh; do t "$f" $SH -n $f; done
-t "нет Windows-переносов строк" not grep -l $'\r' "${SCRIPTS[@]}" tests/run.sh success.txt
+for f in install.sh uninstall.sh client/cf-probe.sh; do t "$f" $SH -n $f; done
+t "нет Windows-переносов строк" not grep -l $'\r' "${SCRIPTS[@]}" $PS1 tests/run.sh success.txt
 t "SHA256SUMS совпадает (иначе: bash tests/run.sh sums)" sha256sum -c --quiet SHA256SUMS
-t "в SHA256SUMS есть все файлы, которые скачивает install.sh" same "$(sed 's/.* [ *]//' SHA256SUMS | sort | tr '\n' ' ')" "install.sh server.sh success.txt uninstall.sh "
+t "в SHA256SUMS есть все скачиваемые файлы" same "$(sed 's/.* [ *]//' SHA256SUMS | LC_ALL=C sort | tr '\n' ' ')" "$PS1 client/cf-probe.sh install.sh server.sh success.txt uninstall.sh "
 if command -v shellcheck >/dev/null; then t "shellcheck" shellcheck -x "${SCRIPTS[@]}" tests/run.sh; else no "shellcheck не установлен — пропуск"; fi
 
 echo "Адрес проекта и справка"
@@ -42,7 +43,7 @@ address() {
     ! grep -n 'YOUR[_]' "${SCRIPTS[@]}" README.md || return 1
     bases=$(grep -ohE 'https://raw\.githubusercontent\.com/[^/]+/[^/]+/v[0-9.]+[0-9]' install.sh README.md | sort -u)
     if [[ $(wc -l <<<"$bases") != 1 || $bases != */v$v ]]; then echo "адреса: $bases, версия: $v"; return 1; fi
-    ! grep -LE "^# WIRED VPN ${v//./\\.}( |\$)" "${SCRIPTS[@]}" README.md | grep . || { echo "в первых строках этих файлов другой номер, а нужен $v"; return 1; }
+    ! LC_ALL=C grep -LE "^(.{3})?# WIRED VPN ${v//./\\.}( |\$)" "${SCRIPTS[@]}" $PS1 README.md | grep . || { echo "в первых строках этих файлов другой номер, а нужен $v"; return 1; }
 }
 t "адрес везде один, тег совпадает с версией" address
 readme_flags() {
@@ -53,6 +54,13 @@ readme_flags() {
     return $bad
 }
 t "все параметры из README есть в server.sh" readme_flags
+probe_flags() {
+    local f file
+    while IFS= read -r f; do
+        for file in client/cf-probe.sh $PS1; do grep -qE -- "^  $f " "$file" || { echo "$file не знает $f"; return 1; }; done
+    done < <(grep -oE 'cf-probe\.(sh|ps1) --[a-z-]+|--(domain|path) [^ `]+ --path' README.md | grep -oE -- '--[a-z-]+' | sort -u)
+}
+t "параметры cf-probe из README есть в обоих скриптах" probe_flags
 
 echo "Секреты"
 FILES=()
@@ -77,7 +85,7 @@ public_ips() {
     local found nets
     nets=$(sed -nE 's/^readonly CF_(NETS|KNOWN)="(.*)"$/\2/p' server.sh | tr ' ' '\n' | sed 's|/.*||; s/\./\\./g' | paste -sd '|') # общие сети Cloudflare
     found=$(grep -ohE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "${FILES[@]}" | sort -u |
-        grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$)' | grep -vxE "${nets:-нет}|104\.16\.0\.[1-9]")
+        grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$|9\.9\.9\.9$|198\.1[89]\.)' | grep -vxE "${nets:-нет}|104\.16\.0\.[1-9]")
     [[ -z $found ]] || { echo "$found"; return 1; }
 }
 t "нет чужих публичных IP" public_ips
@@ -179,13 +187,22 @@ clash() { srv eval "ST[CF_IPS]='$1'; render_clash $2 $3"; } # адреса vless
 clash "104.16.0.1 104.16.0.2" 1 1 >"$T/c-both"; clash "104.16.0.1 104.16.0.2" 1 0 >"$T/c-vless"; clash "" 1 0 >"$T/c-domain"; clash "" 0 1 >"$T/c-mieru"
 group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | awk -v g="$2" '$1 == "-" { on = ($3 == g); next } /^    / && on' | sed 's/^ *//' | paste -sd ' '; } # файл группа
 field() { grep -E "^ +$2: " "$T/$1" | sed 's/.*: //' | sort | uniq -c | tr -s ' ' | sed 's/^ //' | paste -sd ' '; }
-CHECK="url: https://www.gstatic.com/generate_204 interval: 300 lazy: true"
+CHECK="url: https://www.gstatic.com/generate_204 interval: 120 lazy: false tolerance: 50"
 KNOWN=$(sed -n 's/^readonly CF_KNOWN="\(.*\)"$/\1/p' server.sh)
-CF6="vless-cf-1, vless-cf-2, vless-cf-3, vless-cf-4, vless-cf-5, vless-cf-6"
-t "WIRED: адреса Cloudflare, потом mieru, домен последним" same "$(group c-both WIRED)" "type: fallback proxies: [CLOUDFLARE, $CF6, mieru, vless-ws] $CHECK"
-t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [CLOUDFLARE, $CF6, vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
-t "CLOUDFLARE: шесть адресов, берётся быстрый" same "$(group c-both CLOUDFLARE)" "type: url-test proxies: [$CF6] $CHECK tolerance: 50"
-t "без VLESS группы CLOUDFLARE нет" not grep -qE 'CLOUDFLARE|vless' "$T/c-mieru"
+CF8="vless-cf-1, vless-cf-2, vless-cf-3, vless-cf-4, vless-cf-5, vless-cf-6, vless-cf-7, vless-cf-8"
+t "WIRED: адреса Cloudflare, потом mieru, домен последним" same "$(group c-both WIRED)" "type: fallback proxies: [$CF8, mieru, vless-ws] $CHECK"
+t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [$CF8, vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
+flat() { local f; for f in "$T"/c-*; do same "$(sed -n '/^proxy-groups:/,/^rules:/s/^  - name: //p' "$f")" WIRED && ! grep -n CLOUDFLARE "$f" || return 1; done; }
+t "группа одна, вложенной CLOUDFLARE нет" flat
+often() {
+    local f n
+    for f in "$T"/c-*; do
+        n=$(sed -n 's/^    interval: //p' "$f")
+        if ((n < 30 || n > 120)) || ! grep -qx '    lazy: false' "$f"; then echo "интервал $n"; return 1; fi
+    done
+}
+t "узлы проверяются не реже раза в 2 минуты и без трафика" often
+t "выбор узла не запоминается" same "$(grep -A1 '^profile:' "$T/c-both" | tail -n 1)" "  store-selected: false"
 no_direct() { # DIRECT бывает только в правилах, а группа со старым именем PROXY не встречается нигде
     local f
     for f in "$T"/c-*; do
@@ -201,24 +218,25 @@ defined() { # каждое имя в группах — это узел или �
     for f in "$T"/c-*; do same "$(sed -n 's/^    proxies: \[\(.*\)\]$/\1/p' "$f" | tr -d ' ' | tr ',' '\n' | sort -u)" "$(sed -n 's/^  - name: //p' "$f" | grep -vx WIRED | sort)" || return 1; done
 }
 t "группы собраны из узлов этого же файла, лишних узлов нет" defined
-t "узлы: адреса домена, общие адреса, сам домен" same "$(sed -n 's/^    server: //p' "$T/c-vless" | paste -sd ' ')" "104.16.0.1 104.16.0.2 $(for i in 1 3 4 2; do cut -d ' ' -f $i <<<"$KNOWN"; done | paste -sd ' ') vpn.example.com"
+t "узлы: адреса домена, общие адреса, сам домен" same "$(sed -n 's/^    server: //p' "$T/c-vless" | paste -sd ' ')" "104.16.0.1 104.16.0.2 $KNOWN vpn.example.com"
 t "у каждого узла свой servername, Host, uuid, путь и TLS" same "$(for k in servername Host uuid path tls skip-cert-verify; do field c-vless $k; done | paste -sd ' ')" \
-    "7 vpn.example.com 7 vpn.example.com 7 11111111-2222-4333-8444-555555555555 7 /0a1b2c3d4e5f 7 true 7 false"
+    "9 vpn.example.com 9 vpn.example.com 9 11111111-2222-4333-8444-555555555555 9 /0a1b2c3d4e5f 9 true 9 false"
 pool() { srv eval "ST[CF_IPS]='$1'; cf_pool"; }
-pool_ok() { # какие бы адреса ни были у домена: от 4 до 6, без повторов, все из Cloudflare, сетей не меньше трёх
+pool_ok() { # какие бы адреса ни были у домена: все общие на месте, без повторов, все из Cloudflare
     local own p ip n
     while IFS= read -r own; do
         ST[CF_IPS]=$own
         p=$(cf_pool | tr ' ' '\n')
         n=$(wc -l <<<"$p")
         for ip in $p; do is_cf_ip "$ip" || { echo "не Cloudflare: $ip"; return 1; }; done
-        ((n >= 4 && n <= 6 && n == $(sort -u <<<"$p" | wc -l))) || { echo "адресов $n: «$own» → $p"; return 1; }
-        (($(cut -d. -f1,2 <<<"$p" | sort -u | wc -l) >= 3)) || { echo "мало сетей: «$own» → $p"; return 1; }
+        ((n >= 6 && n <= 12 && n == $(sort -u <<<"$p" | wc -l))) || { echo "адресов $n: «$own» → $p"; return 1; }
+        for ip in $KNOWN; do grep -qxF "$ip" <<<"$p" || { echo "нет $ip: «$own» → $p"; return 1; }; done
     done < <(printf '%s\n' "" 104.16.0.1 "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 104.16.0.7 104.16.0.8" "$KNOWN" "$(cut -d ' ' -f 1,2 <<<"$KNOWN")" "$(cut -d ' ' -f 3,4 <<<"$KNOWN")" "$(cut -d ' ' -f 1 <<<"$KNOWN") 104.16.0.1")
 }
-t "пул: 4–6 адресов из разных сетей Cloudflare, без повторов" srv pool_ok
-t "пул: у домена нет адресов — только общие" same "$(pool "" | tr ' ' '\n' | sort)" "$(tr ' ' '\n' <<<"$KNOWN" | sort)"
-t "пул: много своих — берём три, остальное из других сетей" same "$(pool "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5" | cut -d ' ' -f 1-3)" "104.16.0.1 104.16.0.2 104.16.0.3"
+t "пул: общие адреса всегда есть, без повторов, только Cloudflare" srv pool_ok
+t "пул: общие адреса — те, что договорились" same "$KNOWN" "104.21.29.85 172.67.148.165 188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
+t "пул: у домена нет адресов — только общие" same "$(pool "")" "$KNOWN"
+t "пул: свои первыми, не больше шести" same "$(pool "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 104.16.0.7")" "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 $KNOWN"
 dns() { grep -E "^ +\"?$1\"?: " "$T/c-both" | sed 's/^[^[]*//'; }
 DIRECT_DNS='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
 t "DNS: адрес сервера узнаём у 1.1.1.1 и 8.8.8.8" same "$(dns default-nameserver) $(dns proxy-server-nameserver)" "[1.1.1.1, 8.8.8.8] $DIRECT_DNS"
@@ -259,6 +277,108 @@ t "ответы 1.1.1.1, dns.google и DNS зоны: без повторов, п
 t "адрес самого сервера в профиль не попадает" same "$(refresh :)" "104.16.0.1 104.16.0.2 104.16.0.3"
 t "DNS молчит: прежние адреса остаются" same "$(refresh 'curl() { return 7; }; dig() { return 9; }; ST[CF_IPS]="104.16.0.7 104.16.0.8"')" "104.16.0.7 104.16.0.8"
 t "облако выключили: своих адресов у домена больше нет" same "$(refresh 'curl() { echo "{\"Answer\":[{\"data\":\"192.0.2.10\"}]}"; }; dig() { :; }; ST[CF_IPS]=104.16.0.7')" ""
+
+echo "Проверка адресов со стороны клиента (cf-probe)"
+lists() { local a b; for a in "CF_KNOWN SEEDS Seeds" "CF_NETS NETS Nets"; do read -r a b c <<<"$a"; same "$(sed -nE "s/^$b=\"(.*)\"\$/\1/p" client/cf-probe.sh)|$(sed -nE "s/^\\\$$c = \"(.*)\"\$/\1/p" $PS1)" "$(sed -nE "s/^readonly $a=\"(.*)\"\$/\1|\1/p" server.sh)" || return 1; done; }
+t "списки адресов и сетей те же, что в server.sh" lists
+t "cf-probe.ps1 в UTF-8 с BOM: иначе PowerShell 5.1 испортит русские буквы" same "$(head -c 3 $PS1 | od -An -tx1 | tr -d ' \n')" efbbbf
+# Настоящий скрипт и поддельная сеть: ALIVE — «адрес=мс», у остальных адресов код CODE
+mkdir "$T/net"
+cat >"$T/net/curl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *1.1.1.1/dns-query*) echo '{"Answer":[{"type":5,"data":"a.example.net."},{"type":1,"data":"104.16.0.1"},{"type":1,"data":"192.0.2.10"}]}' ;;
+    *8.8.8.8/resolve*) echo '{"Answer": [{"type": 1, "data": "104.16.0.2"}, {"type": 1, "data": "104.16.0.1"}]}' ;;
+    *9.9.9.9/dns-query?dns=AAABAAABAAAAAAAAA3Zwbg*) printf '\0\0\x81\x80\0\1\0\1\0\0\0\0\3vpn\7example\3com\0\0\1\0\1\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\x68\x10\0\3' ;;
+    *--resolve*)
+        ip="$*"; ip=${ip#*:443:}; ip=${ip%% *}; echo "$ip" >>"$ASKED"
+        [[ "$*" == *"https://vpn.example.com/0a1b2c3d4e5f" ]] || exit 3
+        for a in $ALIVE; do [[ $ip != ${a%=*} ]] || { printf '%s 101 0.%03d\n' "$ip" "${a#*=}"; exit 28; }; done
+        echo "$ip ${CODE:-000} 0.000"; exit 28 ;;
+    *-sv*) echo "*   Trying ${TRY:-104.16.0.1}:443..." >&2 ;;
+esac
+EOF
+cat >"$T/net/dig" <<'EOF'
+#!/bin/sh
+case "$*" in *"NS vpn.example.com "*) ;; *"NS example.com "*) echo ada.ns.cloudflare.com. ;; *"A vpn.example.com @ada.ns.cloudflare.com."*) echo 104.16.0.4 ;; esac
+EOF
+printf '#!/bin/sh\necho "104.21.32.1 via 192.0.2.1 dev ${DEV:-eth0} src 192.0.2.7"\n' >"$T/net/ip"
+chmod +x "$T/net/"*
+WHO=(--domain vpn.example.com --path /0a1b2c3d4e5f)
+probe() { : >"$T/asked"; ASKED="$T/asked" PATH="$T/net:$PATH" $SH client/cf-probe.sh "$@"; } # ALIVE= DEV= … probe параметры
+probe_list() { # все источники на месте, чужих и повторов нет
+    local ip n
+    ALIVE="" probe "${WHO[@]}" >/dev/null 2>&1
+    for ip in 104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 $KNOWN; do grep -qxF "$ip" "$T/asked" || { echo "не проверен $ip"; return 1; }; done
+    n=$(wc -l <"$T/asked")
+    ((n > 60 && n == $(sort -u "$T/asked" | wc -l))) || { echo "адресов $n или есть повторы"; return 1; }
+    srv eval 'while read -r ip; do is_cf_ip "$ip" || { echo "не Cloudflare: $ip"; exit 1; }; done' <"$T/asked"
+}
+t "кандидаты: три DoH, DNS зоны, общий список и случайные, только Cloudflare" probe_list
+MIX="172.67.160.1=300 104.16.0.3=250 104.21.32.1=80 104.16.0.1=120 104.16.0.4=130"
+t "рабочие адреса по возрастанию задержки" same "$(ALIVE=$MIX probe "${WHO[@]}" 2>/dev/null | tr -s ' ' | paste -sd ';')" "104.21.32.1 80 мс;104.16.0.1 120 мс;104.16.0.4 130 мс;104.16.0.3 250 мс;172.67.160.1 300 мс"
+says() { # код текст, потом команда
+    local code=$1 text=$2 out rc=0
+    shift 2
+    out=$("$@" 2>&1) || rc=$?
+    [[ $rc == "$code" && $out == *"$text"* ]] || { echo "код $rc, вывод: $out"; return 1; }
+}
+t "никто не ответил: код 1" says 1 "Ни один адрес не ответил" probe "${WHO[@]}"
+CODE=404 t "отвечает 404: дело в пути, а не в провайдере" says 1 "кодом 404 вместо 101" probe "${WHO[@]}"
+t "без параметров и с чужими: ошибка" says 2 "нужны --domain и --path" probe
+t "неизвестный параметр: ошибка" says 2 "неизвестный параметр" probe --foo
+# Переписанный профиль должен совпасть до буквы с тем, что сделал бы server.sh с этими адресами
+want() { srv eval "cf_pool() { echo '104.21.32.1 104.16.0.1 104.16.0.4 104.16.0.3 172.67.160.1'; }; ST[CF_IPS]=; render_clash $1 $2"; }
+for m in 1 0; do want 1 $m >"$T/want-$m"; done
+write_sh() { cp "$T/$1" "$T/p.yaml"; rm -f "$T/p.yaml.bak"; ALIVE=$MIX probe --write-clash "$T/p.yaml"; }
+rewritten() { # чем: файл ожидаемое
+    "$1" "$2" >/dev/null 2>&1 || { echo "код $?"; return 1; }
+    diff "$T/$3" "$T/p.yaml" && cmp "$T/$2" "$T/p.yaml.bak"
+}
+t "профиль: только рабочие адреса, остальное прежнее, копия сохранена" rewritten write_sh c-both want-1
+t "профиль без mieru" rewritten write_sh c-vless want-0
+# Старый профиль с вложенной группой, списками в столбик, кавычками и переносами Windows
+old_style() { sed -E '/^  - name: WIRED/i\  - name: CLOUDFLARE\n    type: url-test\n    proxies:\n      - "vless-cf-1"\n      - "vless-cf-2"\n      - "vless-cf-3"\n    url: x' "$1" | sed -E 's/^(  - name: )(vless-cf-[0-9]+)$/\1"\2"/; s/$/\r/'; }
+old_style "$T/c-both" >"$T/c-old"
+sed -E '/^  - name: WIRED/i\  - name: CLOUDFLARE\n    type: url-test\n    proxies:\n      - vless-cf-1\n      - vless-cf-2\n      - vless-cf-3\n      - vless-cf-4\n      - vless-cf-5\n    url: x' "$T/want-1" | sed 's/$/\r/' >"$T/want-old"
+t "старый профиль: списки в столбик, кавычки, переносы Windows" rewritten write_sh c-old want-old
+kept() { # профиль и папка не изменились; остальное — как у says
+    cp "$T/c-both" "$T/p.yaml"; rm -f "$T/p.yaml.bak"
+    says "$@" --write-clash "$T/p.yaml" && cmp "$T/c-both" "$T/p.yaml" && [[ ! -e $T/p.yaml.bak ]]
+}
+t "рабочих адресов нет: профиль не тронут" kept 1 "Профиль не изменён" probe
+ALIVE=$MIX DEV=tun0 t "включён VPN: профиль не тронут" kept 2 "включён VPN (tun0)" probe
+ALIVE=$MIX TRY=198.18.0.25 t "включён Clash с fake-ip: профиль не тронут" kept 2 "включён VPN (fake-ip)" probe
+ALIVE=$MIX t "профиль от другого домена не тронут" kept 2 "другой домен" probe --domain other.example.com
+t "нет узлов vless-cf: понятная ошибка" says 2 "нет узлов vless-cf-1" probe --write-clash "$T/c-mieru"
+eight() { local ips; ips=$(for i in 11 12 13 14 15 16 17 18 19; do printf '104.16.0.%s=%s ' $i $i; done); SEEN=$(ALIVE="104.16.0.1=1 104.16.0.2=2 104.16.0.3=3 104.16.0.4=4 104.21.29.85=5 104.21.32.1=6 172.67.148.165=7 172.67.160.1=8 188.114.96.0=9 188.114.97.0=10 $ips" write_eight); same "$SEEN" "104.16.0.1 104.16.0.2 104.21.29.85 104.21.32.1 172.67.148.165 172.67.160.1 188.114.96.0 188.114.97.0"; }
+write_eight() { cp "$T/c-vless" "$T/p.yaml"; probe --write-clash "$T/p.yaml" >/dev/null 2>&1; sed -nE 's/^    server: ([0-9.]+)$/\1/p' "$T/p.yaml" | paste -sd ' '; }
+t "в профиль — восемь быстрых, не больше двух из одной сети" eight
+if command -v pwsh >/dev/null; then
+    cat >"$T/t.ps1" <<'EOF'
+. ./client/cf-probe.ps1
+function Get-Tunnel { $env:TUNNEL }
+function Invoke-Parallel($Code, $Items) {
+    if ("$Code" -match 'HttpWebRequest') { '104.16.0.1', '192.0.2.10', '104.16.0.2', '104.16.0.3', '104.16.0.4'; return }
+    $alive = @{}; foreach ($a in "$env:ALIVE".Split(' ')) { if ($a) { $k, $v = $a.Split('='); $alive[$k] = [int]$v } }
+    Set-Content $env:ASKED @($Items | ForEach-Object { $_[0] })
+    foreach ($i in $Items) { [pscustomobject]@{ Ip = $i[0]; Code = $(if ($alive[$i[0]]) { 101 } else { [int]$env:CODE }); Ms = [int]$alive[$i[0]] } }
+}
+try { Invoke-Main $args } catch { Write-Note "Ошибка: $($_.Exception.Message)"; $Rc = 2 }
+exit $Rc
+EOF
+    probe() { : >"$T/asked"; ASKED="$T/asked" pwsh -NoProfile -File "$T/t.ps1" "$@"; } # дальше то же самое, но для Windows-скрипта
+    t "PowerShell: кандидаты" probe_list
+    t "PowerShell: рабочие адреса по возрастанию задержки" same "$(ALIVE=$MIX probe "${WHO[@]}" | grep мс | tr -s ' ' | paste -sd ';')" "104.21.32.1 80 мс;104.16.0.1 120 мс;104.16.0.4 130 мс;104.16.0.3 250 мс;172.67.160.1 300 мс"
+    t "PowerShell: профиль" rewritten write_sh c-both want-1
+    t "PowerShell: старый профиль" rewritten write_sh c-old want-old
+    t "PowerShell: рабочих адресов нет" kept 1 "Профиль не изменён" probe
+    CODE=404 t "PowerShell: отвечает 404" says 1 "кодом 404 вместо 101" probe "${WHO[@]}"
+    ALIVE=$MIX TUNNEL="Meta Tunnel" t "PowerShell: включён VPN" kept 2 "включён VPN (Meta Tunnel)" probe
+    ALIVE=$MIX t "PowerShell: другой домен" kept 2 "другой домен" probe --domain other.example.com
+    t "PowerShell: восемь быстрых" eight
+    t "PowerShell: без параметров ошибка" says 2 "нужны --domain и --path" pwsh -NoProfile -File $PS1
+else no "PowerShell не установлен — cf-probe.ps1 не запускался"; fi
 
 echo "Подписка"
 TOKEN=$(printf 'ab%.0s' {1..24}) # выдуманный: 48 знаков

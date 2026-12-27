@@ -20,6 +20,6 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -x install.sh server.sh uninstall.sh tests/run.sh
+          shellcheck -x install.sh server.sh uninstall.sh client/cf-probe.sh tests/run.sh
       - name: tests/run.sh
         run: bash tests/run.sh

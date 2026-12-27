@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.2 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.3 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.2"
+readonly WV_VERSION="0.2.3"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -47,8 +47,9 @@ readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/
 readonly SITE_ROOT=/var/www/wired-site # сайт-заглушка: $SITE_ROOT/<домен>/index.html и ещё три файла
 # Сети Cloudflare, https://www.cloudflare.com/ips-v4
 readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
-# Общие адреса Cloudflare из разных сетей: любой домен с оранжевым облаком открывается через каждый из них
-readonly CF_KNOWN="188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
+# Общие адреса Cloudflare из разных сетей: любой домен с оранжевым облаком открывается через каждый из них.
+# Удлинять список незачем: что закрыто у провайдера клиента, отсюда не видно. Это проверяет client/cf-probe
+readonly CF_KNOWN="104.21.29.85 172.67.148.165 188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
 readonly LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/wired-vpn-nginx.sh
 readonly CF_INI=$ETC/cloudflare.ini
 readonly MITA_JSON=$ETC/mita.json
@@ -1617,14 +1618,13 @@ cf_refresh() {
     else warn "Облако у $d серое: VLESS идёт к серверу напрямую, его IP виден провайдеру. Включите оранжевое облако в Cloudflare, профиль Clash менять не нужно"; fi
 }
 
-# Адреса для профиля Clash, от 4 до 6 без повторов: до трёх своих у домена, остальные общие.
-# Сначала общие из других сетей, чем свои: провайдер обычно закрывает сеть целиком
+# Адреса для профиля Clash без повторов: свои у домена (до шести), потом общие. Это только кандидаты,
+# рабочий выбирает клиент из своей сети
 cf_pool() {
     local ip pool=()
     read -ra pool <<<"$(st CF_IPS)"
-    pool=("${pool[@]:0:3}")
-    for ip in $CF_KNOWN; do [[ " ${pool[*]}" == *" ${ip%.*.*}."* ]] || pool+=("$ip"); done
-    for ip in $CF_KNOWN; do ((${#pool[@]} >= 6)) || [[ " ${pool[*]} " == *" $ip "* ]] || pool+=("$ip"); done
+    pool=("${pool[@]:0:6}")
+    for ip in $CF_KNOWN; do [[ " ${pool[*]} " == *" $ip "* ]] || pool+=("$ip"); done
     echo "${pool[*]}"
 }
 
@@ -1651,12 +1651,16 @@ EOF
 list() { local s; printf -v s '%s, ' "$@"; printf '%s' "${s%, }"; } # a b c → a, b, c
 
 render_clash() { # vless(0|1) mieru(0|1)
-    local pool=() main=() ip check=$'    url: https://www.gstatic.com/generate_204\n    interval: 300\n    lazy: true'
+    local main=() ip
     # Напрямую, мимо VPN. Первым отвечает DoH или обычный DNS: если провайдер закрыл одно, работает другое
     local dns='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
     cat <<EOF
 # Clash Verge Rev (ядро mihomo). Создано WIRED VPN. Внутри пароль — никому не показывайте.
 ipv6: false
+
+# Узел, выбранный вручную, после перезапуска не запоминается
+profile:
+  store-selected: false
 
 # Без этого блока имена сайтов уходят в DNS провайдера
 dns:
@@ -1677,12 +1681,9 @@ EOF
     if (($1)); then
         # Один и тот же сервер через разные адреса Cloudflare. DNS для них не нужен
         for ip in $(cf_pool); do
-            pool+=("vless-cf-$((${#pool[@]} + 1))")
-            clash_vless "${pool[-1]}" "$ip"
+            main+=("vless-cf-$((${#main[@]} + 1))")
+            clash_vless "${main[-1]}" "$ip"
         done
-        # Адреса ещё и сами по себе: если первый закрыт, в начале, пока скорость не измерена, группа CLOUDFLARE
-        # не отвечает. Тогда нужен другой адрес Cloudflare, а не mieru с открытым IP сервера
-        main+=(CLOUDFLARE "${pool[@]}")
     fi
     if (($2)); then
         main+=(mieru)
@@ -1703,10 +1704,22 @@ EOF
         main+=(vless-ws)
         clash_vless vless-ws "$(st DOMAIN)"
     fi
-    # Выбирать вручную нечего, и DIRECT здесь быть не должно: Clash Verge помнит выбор из старых профилей
-    printf '\nproxy-groups:\n  - name: WIRED\n    type: fallback\n    proxies: [%s]\n%s\n' "$(list "${main[@]}")" "$check"
-    ((!$1)) || printf '  - name: CLOUDFLARE\n    type: url-test\n    proxies: [%s]\n%s\n    tolerance: 50\n' "$(list "${pool[@]}")" "$check"
-    echo
+    # Одна группа без вложенных: берётся первый узел, который отвечает у клиента. Не url-test: mieru идёт напрямую,
+    # почти всегда быстрее и забрал бы весь трафик, открыв IP сервера. tolerance читает только url-test, здесь она
+    # на случай, если тип поменяют. lazy: false — закрытый адрес заметен заранее, а не когда открывают сайт.
+    # DIRECT здесь быть не должно: Clash Verge помнит выбор из старых профилей
+    cat <<EOF
+
+proxy-groups:
+  - name: WIRED
+    type: fallback
+    proxies: [$(list "${main[@]}")]
+    url: https://www.gstatic.com/generate_204
+    interval: 120
+    lazy: false
+    tolerance: 50
+
+EOF
     clash_rules
 }
 
@@ -1953,6 +1966,7 @@ cmd_install_vless() {
         [[ " $(st SITES) " != *" $was "* ]] || note "Файлы сайта $was оставлены, удалятся вместе с VLESS"
     fi
     [[ $O_SITE != page ]] || note "Файлы сайта можно заменить своими: $SITE_ROOT/$domain"
+    note "VPN не подключается, хотя здесь всё работает? Проверьте адреса Cloudflare из своей сети: cf-probe, см. README"
     if [[ -z $(st SUB_TOKEN) ]]; then note "Чтобы профиль в Clash обновлялся сам: wired-vpn subscription"
     elif ((O_ROTATE)); then note "Адрес подписки прежний: клиенты сами получат новые ключи. Сменить и его: wired-vpn subscription --rotate"; fi
     show_after_install
