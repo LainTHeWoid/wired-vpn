@@ -1,7 +1,9 @@
-﻿# WIRED VPN 0.2.3 — какие адреса Cloudflare открываются из вашей сети (Windows; для Linux и macOS — cf-probe.sh)
+﻿# WIRED VPN 0.2.4 — какие адреса Cloudflare открываются из вашей сети (Windows; для Linux и macOS — cf-probe.sh)
 #
 #   powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --domain notes.example.com --path /секретный-путь
 #   powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --write-clash clash.yaml       домен и путь возьмёт из профиля
+#
+# Для XHTTP и gRPC путь не нужен: проверяется, открывается ли через этот адрес сайт домена.
 #
 # Запускайте на своём компьютере с выключенным VPN. Сервер эту проверку не заменит: он в другой сети,
 # а провайдеры закрывают разные адреса. Ничего, кроме файла из --write-clash, скрипт не меняет.
@@ -20,7 +22,8 @@ $Usage = @'
 Проверяет из вашей сети, через какие адреса Cloudflare открывается VPN. Запускайте с выключенным VPN.
 
   --domain ДОМЕН        домен VLESS
-  --path /ПУТЬ          секретный путь WebSocket: в ссылке vless:// это path (%2F — это /)
+  --path /ПУТЬ          секретный путь WebSocket: в ссылке vless:// это path (%2F — это /).
+                        Для XHTTP и gRPC не нужен: без него проверяется, открывается ли сайт домена
   --write-clash ФАЙЛ    оставить в профиле Clash только рабочие адреса, прежний файл сохранить как ФАЙЛ.bak.
                         --domain и --path тогда не нужны, они есть в профиле
   --force               менять профиль, даже если похоже, что VPN включён
@@ -106,7 +109,8 @@ function Get-Candidate([string]$Domain, [string]$Text) { # $Text — профи�
 }
 
 # ---------- проверка ----------
-# 101 — открылись и TLS с нашим доменом (сертификат проверяется), и WebSocket. Соединение прямое, мимо системного прокси
+# 101 — открылись и TLS с нашим доменом (сертификат проверяется), и WebSocket. Путь «/» — просто сайт.
+# Соединение прямое, мимо системного прокси
 $ProbeCode = {
     param($Ip, $Domain, $Path, $Ms)
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -117,8 +121,9 @@ $ProbeCode = {
         if ($tcp.ConnectAsync($Ip, 443).Wait($Ms)) {
             $tls = New-Object Net.Security.SslStream($tcp.GetStream(), $false)
             if ($tls.AuthenticateAsClientAsync($Domain).Wait((& $left))) {
-                $ask = "GET $Path HTTP/1.1`r`nHost: $Domain`r`nConnection: Upgrade`r`nUpgrade: websocket`r`n" +
-                    "Sec-WebSocket-Version: 13`r`nSec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==`r`n`r`n"
+                $ask = "GET $Path HTTP/1.1`r`nHost: $Domain`r`n"
+                if ($Path -eq '/') { $ask += "Connection: close`r`n`r`n" }
+                else { $ask += "Connection: Upgrade`r`nUpgrade: websocket`r`nSec-WebSocket-Version: 13`r`nSec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==`r`n`r`n" }
                 $bytes = [Text.Encoding]::ASCII.GetBytes($ask)
                 $tls.Write($bytes, 0, $bytes.Length)
                 $buf = New-Object byte[] 64
@@ -150,7 +155,7 @@ function Get-Tunnel([string]$Domain) { # чем занят путь к Cloudflar
 # ---------- профиль Clash ----------
 $CfName = '["'']?vless-cf-\d+["'']?'
 
-function Get-ProfileValue([string]$Text, [string]$Key) { # servername|path — значение у первого узла vless-cf-*
+function Get-ProfileValue([string]$Text, [string]$Key) { # servername|network|path — значение у первого узла vless-cf-*
     $on = $false
     foreach ($line in $Text -split '\r?\n') {
         if ($line -match '^ *- name:') { if ($on) { return }; $on = $line -match "^ *- name: *$CfName *$"; continue }
@@ -224,15 +229,18 @@ function Invoke-Main([string[]]$Argv) {
         $file = (Resolve-Path -LiteralPath $file).ProviderPath
         $text = [IO.File]::ReadAllText($file)
         $d = Get-ProfileValue $text 'servername'; $p = Get-ProfileValue $text 'path'
+        if ((Get-ProfileValue $text 'network') -in 'xhttp', 'grpc') { $p = '/' }
         if (-not $d -or -not $p) { throw "в $file нет узлов vless-cf-1, vless-cf-2… Возьмите свежий clash.yaml с сервера" }
         if (-not $domain) { $domain = $d }
         if (-not $path) { $path = $p }
     }
-    if (-not $domain -or -not $path) { throw 'нужны --domain и --path (или --write-clash). Справка: --help' }
+    if (-not $domain) { throw 'нужен --domain или --write-clash. Справка: --help' }
     $domain = $domain.ToLowerInvariant()
     $path = '/' + ($path -replace '^/', '')
     if ($domain -notmatch '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z0-9]$') { throw "это не домен: $domain" }
-    if ($path -notmatch '^/[A-Za-z0-9/._~%-]+$') { throw "неправильный путь: $path" }
+    if ($path -notmatch '^/[A-Za-z0-9/._~%-]*$') { throw "неправильный путь: $path" }
+    # Какой код значит «работает». Сайт домена — это страница или переадресация
+    if ($path -eq '/') { $good = 200, 302; $check = 'сайт домена, не сам VPN' } else { $good = @(101); $check = 'WebSocket' }
     if ($file -and ($d -cne $domain -or $p -cne $path)) { throw "в $file другой домен или путь. Уберите --domain и --path, они есть в профиле" }
 
     $vpn = Get-Tunnel $domain
@@ -243,15 +251,15 @@ function Invoke-Main([string[]]$Argv) {
 
     Write-Note "Собираю адреса для $domain"
     $list = @(Get-Candidate $domain $text)
-    Write-Note "Проверяю адреса ($($list.Count)), это около 10 секунд"
+    Write-Note "Проверяю адреса ($($list.Count)), это около 10 секунд. Что проверяется: $check"
     $results = @(Test-Address $list $domain $path)
-    $alive = @($results | Where-Object { $_.Code -eq 101 } | Sort-Object Ms)
+    $alive = @($results | Where-Object { $_.Code -in $good } | Sort-Object Ms)
 
     if (-not $alive.Count) {
         $script:Rc = 1
-        # Ответ есть, но не 101 — дело не в провайдере
+        # Ответ есть, но не тот — дело не в провайдере
         $code = $results | Where-Object { $_.Code } | Group-Object Code | Sort-Object Count -Descending | Select-Object -First 1
-        if ($code) { Write-Note "Cloudflare отвечает, но кодом $($code.Name) вместо 101. Проверьте --path, а на сервере: wired-vpn status" }
+        if ($code) { Write-Note "Cloudflare отвечает, но кодом $($code.Name) вместо $($good[0]). Проверьте --domain и --path, а на сервере: wired-vpn status" }
         else { Write-Note 'Ни один адрес не ответил. Запустите ещё раз: часть адресов каждый раз случайная. Если не поможет, нужен mieru' }
         if ($file) { Write-Note 'Профиль не изменён' }
         return

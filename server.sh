@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.3 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.4 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.3"
+readonly WV_VERSION="0.2.4"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -44,7 +44,7 @@ readonly XRAY_WANTS=/etc/systemd/system/multi-user.target.wants/wired-xray.servi
 readonly NGX=/etc/nginx/conf.d/wired-vpn.conf
 readonly ACME_ROOT=/var/www/wired-vpn-acme
 readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/clash.yaml и vless.txt
-readonly SITE_ROOT=/var/www/wired-site # сайт-заглушка: $SITE_ROOT/<домен>/index.html и ещё три файла
+readonly SITE_ROOT=/var/www/wired-site # сайт-заглушка: $SITE_ROOT/<домен>/index.html и остальные страницы
 # Сети Cloudflare, https://www.cloudflare.com/ips-v4
 readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
 # Общие адреса Cloudflare из разных сетей: любой домен с оранжевым облаком открывается через каждый из них.
@@ -68,7 +68,7 @@ readonly TRACE_URL="${WIRED_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}
 
 # ---------- параметры командной строки ----------
 YES=0
-O_DOMAIN="" O_EMAIL="" O_CERT="" O_SITE="" O_DECOY="" O_XRAY_PORT=""
+O_DOMAIN="" O_EMAIL="" O_CERT="" O_TRANSPORT="" O_SITE="" O_DECOY="" O_XRAY_PORT=""
 O_EXIT="" O_PORT="" O_SERVER_IP="" O_ENTRY_IP="" O_EXIT_IP="" O_EXIT_GW=""
 O_REPLACE_MITA=0 O_WARP_TOS=0 O_NET_OK=0 O_ROTATE=0 O_PURGE=0
 HAS_TTY=0   # есть ли кому отвечать на вопросы
@@ -346,6 +346,7 @@ is_ipv4() {
 }
 is_private_ip() { [[ $1 =~ ^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 is_cert_method() { [[ $1 == http || $1 == dns ]]; }
+is_transport()   { [[ $1 == ws || $1 == xhttp || $1 == grpc ]]; }
 is_site()        { [[ $1 == page || $1 == redirect ]]; }
 is_exit_vless()  { [[ $1 == direct || $1 == ip2 ]]; }
 is_exit_mieru()  { [[ $1 == direct || $1 == warp || $1 == ip2 ]]; }
@@ -661,20 +662,73 @@ install_xray_bin() {
     rm -rf "$tmp"
 }
 
-render_xray() { # порт uuid путь sendThrough
-    local through=""
+# ---------- способ передачи VLESS ----------
+# Работает один, выбранный. Порт и секрет у каждого свои и после смены остаются в state.env: вернётесь к прежнему
+# способу — снова заработает прежняя ссылка
+transport()    { st TRANSPORT ws; } # до 0.2.4 был только WebSocket
+tr_name()      { case $1 in xhttp) echo XHTTP ;; grpc) echo gRPC ;; *) echo WebSocket ;; esac; }
+tr_port_key()  { case $1 in xhttp) echo XHTTP_PORT ;; grpc) echo GRPC_PORT ;; *) echo XRAY_PORT ;; esac; }
+tr_key()       { case $1 in xhttp) echo XHTTP_PATH ;; grpc) echo GRPC_SERVICE ;; *) echo WS_PATH ;; esac; }
+tr_port()      { st "$(tr_port_key "$1")"; }
+tr_secret()    { st "$(tr_key "$1")"; } # путь, а у gRPC — имя службы без «/»
+tr_new()       { # новый секрет
+    local r
+    r=$(openssl rand -hex 10)
+    case $1 in xhttp) echo "/xhttp-$r" ;; grpc) echo "$r" ;; *) echo "/$r" ;; esac
+}
+
+free_port() { # с какого искать → свободный и не занятый другим способом
+    local p=$1
+    while [[ " $(st XRAY_PORT 10000) $(st XHTTP_PORT) $(st GRPC_PORT) $(st MIERU_PORT) $(st WARP_PORT) " == *" $p "* || -n $(port_owner t "$p") ]]; do p=$((p + 1)); done
+    echo "$p"
+}
+
+tr_port_default() { # способ
+    local p
+    p=$(tr_port "$1")
+    case $1 in xhttp) p=${p:-$(free_port 10001)} ;; grpc) p=${p:-$(free_port 10002)} ;; *) p=${p:-10000} ;; esac
+    echo "$p"
+}
+
+# nginx до 1.19 (в Ubuntu 22.04 — 1.18) обрывает короткие соединения gRPC: «upstream sent frame for closed stream».
+# Сайты открывались бы через раз. Версия ещё неизвестна — проверим снова, когда nginx установится
+grpc_fits() {
+    local v
+    v=$(nginx_version)
+    [[ ! $v =~ ^[0-9] ]] || dpkg --compare-versions "$v" ge 1.20
+}
+grpc_refuse() { die "для gRPC нужен nginx от 1.20, а в этой системе $(nginx_version): он обрывает такие соединения. Возьмите --transport xhttp или ws, либо сервер с Ubuntu 24.04 или Debian 12"; }
+
+choose_transport() { # → O_TRANSPORT
+    local -a grpc=("grpc|gRPC — одно соединение HTTP/2. Сначала включите в Cloudflare: Network → gRPC")
+    if ! grpc_fits; then
+        [[ $O_TRANSPORT != grpc ]] || grpc_refuse
+        grpc=()
+    fi
+    choose O_TRANSPORT "Как передавать VLESS через Cloudflare?" "$(transport)" is_transport \
+        "ws|WebSocket — понимают все клиенты. Если не знаете, что выбрать, берите его" \
+        "xhttp|XHTTP — обычные запросы к сайту. Нужен свежий клиент: Clash Verge Rev от 2.5.0 или v2rayN" "${grpc[@]}"
+}
+
+render_xray() { # порт uuid секрет sendThrough [способ домен]
+    local through="" tr=${5:-ws} net
     [[ -z ${4:-} ]] || through=$'\n      "sendThrough": "'$4'",'
+    case $tr in
+        xhttp) net='"xhttpSettings": { "host": "'$6'", "path": "'$3'", "mode": "auto" }' ;;
+        grpc) net='"grpcSettings": { "serviceName": "'$3'" }' ;;
+        *) net='"wsSettings": { "path": "'$3'" }' ;;
+    esac
     cat <<EOF
 {
   "log": { "loglevel": "warning", "access": "none" },
   "inbounds": [
     {
-      "tag": "vless-ws",
+      "tag": "vless-$tr",
       "listen": "127.0.0.1",
       "port": $1,
       "protocol": "vless",
       "settings": { "clients": [{ "id": "$2" }], "decryption": "none" },
-      "streamSettings": { "network": "ws", "security": "none", "wsSettings": { "path": "$3" } }
+      "streamSettings": { "network": "$tr", "security": "none", $net }
     }
   ],
   "outbounds": [
@@ -705,7 +759,7 @@ EOF
 render_xray_unit() {
     cat <<EOF
 [Unit]
-Description=WIRED VPN: Xray VLESS+WebSocket (127.0.0.1)
+Description=WIRED VPN: Xray VLESS (127.0.0.1)
 After=network-online.target nss-lookup.target
 Wants=network-online.target
 
@@ -745,7 +799,7 @@ put() {
     rm -f "$tmp"
 }
 
-setup_xray() { # порт uuid путь sendThrough
+setup_xray() { # порт uuid секрет sendThrough способ домен
     install_xray_bin
     local tmp changed=0
     tmp=$(mktemp -d)
@@ -760,7 +814,7 @@ setup_xray() { # порт uuid путь sendThrough
     run systemctl enable wired-xray
     if ((changed)) || ! systemctl is-active -q wired-xray; then run systemctl restart wired-xray; fi
     wait_port t "$1" 10 || { journalctl -u wired-xray -n 10 --no-pager >&2 || true; die "Xray не запустился"; }
-    ok "Xray работает на 127.0.0.1:$1"
+    ok "Xray работает на 127.0.0.1:$1 ($(tr_name "$5"))"
     check_meta wired-xray
 }
 
@@ -776,136 +830,575 @@ choose_site() { # → O_SITE и O_DECOY
     fi
     [[ -n $O_SITE ]] || ((YES)) || note "Дальше — что увидит посторонний, если откроет домен в браузере. На работу VPN это не влияет"
     choose O_SITE "Чем прикрыть домен?" "$(site_mode)" is_site \
-        "page|Простой сайт — установщик создаст страничку, домен выглядит обычным сайтом" \
+        "page|Простой сайт — установщик создаст 6-8 страниц, домен выглядит обычным сайтом" \
         "redirect|Переадресация — посетитель попадёт на другой сайт, например в Википедию"
     [[ $O_SITE == page ]] || ask O_DECOY "Куда переадресовать посторонних" "$(st DECOY https://www.wikipedia.org/)" is_url
 }
 
 rnd() { shuf -i "$1-$2" -n 1; }
+any() { shift $((RANDOM % $#)); REPLY=$1; } # один из параметров → $REPLY
 
-# Вид, цвета и тексты случайные, а не вычислены из домена: код открыт, и страницу любого домена можно было бы
-# посчитать заранее и сравнить. Слов про VPN здесь быть не должно, это проверяет tests/run.sh
-site_text() { # вид — четыре случайные строки «заголовок|текст»
+# Вид, цвета и тексты случайные, а не вычислены из домена: код открыт, и сайт любого домена можно было бы
+# посчитать заранее и сравнить. Слов про VPN здесь быть не должно, это проверяет tests/run.sh.
+# «@ » заголовок, «= » описание, «## » подзаголовок, «- » и «+ » списки, остальное — абзацы.
+# {а|б} — один из вариантов, строка с «? » есть не всегда, [author] — имя хозяина сайта
+site_text() { # вид — все статьи этого вида, about-вид — страница «О сайте»
     case $1 in
-        notes) cat <<'EOF' ;;
-Sorting old photos|One folder per year is enough. I tried months and never opened most of them.
-Rye bread, third attempt|Less water, a longer rest, and a hotter oven for the first ten minutes.
-Fixing a wobbly table|It was the floor. A piece of cork under one leg solved it.
-Packing for two days|One bag, one book, a charger. Everything else stayed in the bag last time.
-Watering while away|A bottle with a small hole in the cap lasts about five days.
-Coffee at home|Same beans, slightly coarser grind, much better cup.
-Winter tyres|Book the change in September. By November there is a queue everywhere.
-Library card|It can be renewed by phone. It took me four years to find out.
+        blog) cat <<'EOF' ;;
+@ {Rye bread, third attempt|The third loaf of rye bread|Rye bread, finally}
+= {Less water, a longer rest and a much hotter oven.|What changed between a brick and a loaf.}
+{The first loaf was a brick. The second was a slightly softer brick.|The first two loaves went to the birds, and even they were in no hurry.} {This weekend I tried again|On Sunday I tried once more} and changed only three things, so that I would know what helped.
+## What I changed
+- {Less water: 380 g for 500 g of flour|50 g less water than the recipe asks for}
+- {A whole night in the fridge|A night in the fridge instead of two hours on the table}
+- {Ten minutes at 250 degrees before turning the oven down|A much hotter oven for the first ten minutes}
+{The dough was still sticky, but it kept its shape.|It was the first dough I could move without a scraper and some bad words.} I {baked it in an old cast iron pot|used a heavy pot with a lid}, took the lid off {after half an hour|for the last fifteen minutes} and {waited|tried not to open the oven door}.
+? {The hard part is not cutting it while it is warm.|Everyone says to wait until the next day before cutting it.} {I lasted two hours.|I managed until the evening.}
+{The crust is good, the middle is a little dense, and it keeps for five days.|It is not a bakery loaf, but it is bread, and there is none left.} {Next time I will add caraway.|Next time I will do exactly the same, to see if it was luck.}
+@ {Sorting old photos|Eleven thousand photos|An evening with old photos}
+= {How one huge folder became something I can use.|One folder per year turned out to be enough.}
+{There were eleven thousand pictures in one folder called New.|All my pictures lived in one folder, and many of them were there twice.} {I had been putting this off for years.|It took a rainy weekend and a lot of tea.}
+{First I tried to sort them by event. After an hour I had forty folders and no idea where to put a picture of a sandwich.|My first plan had folders by month, place and person. It lasted about an hour.} {Then I did the simplest thing|So I gave up and went simpler}: one folder per year and nothing inside it.
+## {What I deleted|What went away}
+- {Screenshots, almost all of them|Screenshots of maps and old tickets}
+- {Seven versions of the same sunset|Every sunset except one}
+- {Photos of documents I no longer need|Pictures of parking places}
+? {I kept the blurry ones with people in them.|Blurry pictures of people stayed.} {A sharp photo of a wall is worth less than a bad photo of my grandmother.|They are usually the best ones.}
+{About four thousand are left.|Less than half is left.} {I printed twenty and put them in a real album.|I chose twelve of them for a calendar.} {That was the best part of the whole job.|It is the only part I would happily do again.}
+@ {The phone sleeps in the kitchen|A month without a phone by the bed|An alarm clock for nine euros}
+= {A small change that worked better than I expected.|Notes after a month with a real alarm clock.}
+{I used to read the news in bed and then wonder why I could not sleep.|Every evening ended with one more article, and then another one.} {Four weeks ago|At the start of last month} I bought {the cheapest alarm clock in the shop|a plain alarm clock with two hands} and left the phone to charge in the kitchen.
+{The first week was strange. I kept reaching for something that was not there.|For the first few days I felt I was missing something. I was not.} {By the second week I was reading a book instead.|Then a book moved to the bedside table and stayed there.}
+## {What I noticed|After a month}
+- {I fall asleep faster, probably by half an hour|The light goes out about half an hour earlier}
+- {Mornings are quieter|The first ten minutes of the day belong to me}
+- {The clock ticks. It took three nights to stop hearing it|The clock ticks, and a folded towel under it helps}
+? {Two people tried to call me late in the evening. Both of them wrote in the morning, and nothing was urgent.|Nobody has complained about slow answers yet.}
+{I am keeping it.|The clock stays.} {The phone does not seem to mind.|The kitchen is a good place for a phone.}
+@ {It was the floor|Fixing a wobbly table|The wobbly table}
+= {Two evenings, four felt pads and one piece of cork.|I repaired the wrong thing first.}
+{Our kitchen table has been moving since the day we bought it.|For two years we kept a folded piece of paper under one leg of the kitchen table.} {Every cup of soup was a small adventure.|Guests always noticed it before I could warn them.}
+{I turned it over, tightened every screw and glued one joint that did not need glue.|I took all four legs off, cleaned the threads and put them back.} {Then I put it back in the same place, and it wobbled in exactly the same way.|It looked very solid upside down. It wobbled the moment I turned it over.}
+{A spirit level explained everything.|Then I borrowed a spirit level.} {The table was fine. The floor drops by four millimetres near the window.|The legs were equal. One floor tile was not.}
+## The repair
++ {Find the leg that hangs in the air|Push each corner and find the short side}
++ {Slide paper under it until the table stands still|Add sheets of paper until it stops moving}
++ {Measure the paper and cut a piece of cork of the same thickness|Cut a piece of cork as thick as the paper}
++ {Glue the cork to the leg|Fix the cork with a drop of wood glue}
+{It cost nothing and has held for a month.|Total cost: one wine cork.} {I did not tell anyone about the screws.|The lesson is probably to check the floor first.}
+@ {The long way home|Walking home from work|Forty minutes on foot}
+= {I stopped taking the bus in the evening.|What there is to see between the office and my door.}
+{The bus takes fifteen minutes. Walking takes forty.|By bus it is six stops. On foot it is a little under four kilometres.} {In spring I started walking home twice a week, and now it is most evenings.|I began because of a strike and did not go back when it was over.}
+{There are three possible ways, and the longest one follows the river.|The best route goes through the park and past the old printing house.} {I like the part where the street lamps come on.|In the evening the bakery by the bridge sells what is left for half the price.}
+## {Things I have learned|A few practical notes}
+- {Good shoes matter more than a good coat|Leave a second pair of shoes at work}
+- {A small umbrella is always in the wrong bag|Rain is only unpleasant for the first five minutes}
+- {Without headphones it feels shorter|Some days need music and some days do not}
+? {I also know every cat on the way now. There are five, and one of them expects a greeting.|I have started to recognise people who walk the other way at the same time. We nod.}
+{I arrive a little tired and in a much better mood.|By the time I get home, work is over in my head as well.} {That is worth twenty-five minutes.|The bus cannot do that.}
+@ {Tomatoes on a balcony|What the tomatoes taught me|Six tomato plants}
+= {One summer, six pots and a modest harvest.|Mostly about water, and a little about patience.}
+{In April six small plants stood on the windowsill and looked harmless.|I bought six seedlings because four looked lonely.} {By July I could not open the balcony door completely.|In July they were taller than me.}
+{My first mistake was the pots. Five litres is not enough for anything that wants to be two metres tall.|I started with pots that were far too small and had to move everything in June.} {The second was watering a little every day instead of properly every other day.|Then I watered the leaves, which they do not like at all.}
+## {For next year|Notes for next summer}
+- {Three plants, not six|Fewer plants and bigger pots}
+- {Sticks from the first day, not when they fall over|Tie them up before they need it}
+- {Water in the morning, straight to the soil|Water the soil, never the leaves}
+? {The basil next to them did well without any help at all.|The peppers I planted next to them produced exactly one pepper.}
+{We picked about four kilos in the end.|The harvest was three bowls and one very good salad.} {The shop is cheaper, but the shop does not smell like that.|Nobody would call it efficient, and I am already looking at seeds.}
+@ {Back to the library|A library card again|Getting a library card}
+= {It took ten minutes and I should have done it years ago.|Free books, a warm room and a very patient librarian.}
+{The last time I had a library card I was twelve.|I had walked past the library for four years without going in.} {Last week I went in to escape the rain and came out with three books.|Then I needed one old cookbook that no shop had, and they did.}
+{Signing up took ten minutes and one document.|The form has five lines.} {The librarian asked what I liked and then found something else, which was better.|I was told that nobody has ever read the whole gardening section, and that I was welcome to try.}
+## {What surprised me|Good to know}
+- {You can return books in any branch|There is a box for returns outside, open all night}
+- {They lend board games as well|Magazines can be taken home too, except the newest issue}
+- {There is a quiet room with a view of the courtyard|The reading room is open until eight}
+? {A date stamped in a book is a surprisingly good reason to finish it.|Having three weeks per book makes me read more than owning it does.}
+{So far I have finished two of the three.|One of the three was dull, and I simply gave it back.} {The third is about lighthouses.|Next on the list: something short.}
+EOF
+        wiki) cat <<'EOF' ;;
+@ {Descaling a kettle|Kettle: removing limescale|How to descale a kettle}
+= {Citric acid, half an hour and two rinses.|What to do when white flakes appear in the tea.}
+{Hard water leaves a white layer on the bottom of the kettle.|If the kettle got louder and slower, look at the bottom.} {It is harmless, but the kettle needs more time and power to boil.|The layer is not dangerous, it only wastes time and electricity.}
+## You need
+- {Citric acid, one or two tablespoons per litre of water|Two tablespoons of citric acid}
+- {A soft sponge|A bottle brush or a soft sponge}
+## Steps
++ {Fill the kettle halfway with water and add the acid|Add the acid to a half full kettle}
++ {Bring it to the boil and switch it off|Boil once}
++ {Leave it for 20 to 30 minutes|Wait half an hour}
++ {Pour it out and wipe the walls with the sponge|Empty the kettle and wipe it inside}
++ {Boil fresh water once and pour it away|Rinse, boil clean water and throw that water out}
+? {Vinegar works too, but the kitchen will smell of it until the evening.|Do not use vinegar and citric acid together, one of them is enough.}
+{With hard water, repeat every month or two.|Once every two months is enough for most kettles.} {A water filter makes the gap longer.|If the layer is thick, do it twice in a row instead of scraping it.}
+@ {Bleeding a radiator|Radiator is cold at the top|Letting air out of a radiator}
+= {Cold at the top and warm at the bottom means air.|A five minute job before the heating season.}
+{If a radiator is warm at the bottom and cold at the top, there is air inside.|Gurgling in the pipes and a cold upper part are signs of trapped air.} {Do this once every autumn, starting with the lowest floor.|Check every room in October.}
+## You need
+- {A radiator key|A radiator key or a flat screwdriver, depending on the valve}
+- {A cloth and a small bowl|An old towel and a cup}
+## Steps
++ {Turn the heating off and wait until the radiator is cool|Switch the heating off and let everything cool down}
++ {Hold the cloth under the valve at the top corner|Put the towel under the valve}
++ {Turn the key slowly to the left, a quarter to half a turn|Open the valve a little, never all the way}
++ {Wait until the hissing stops and water comes out|Let the air out until there is a steady drop of water}
++ {Close the valve and wipe it dry|Close it gently, brass is soft}
+{After that, look at the pressure on the boiler and top it up if needed.|Check the boiler pressure at the end. For most houses 1 to 1.5 bar is normal when the system is cold.} {|In a flat with central heating, ask the caretaker first.}
+? {The water may be black. That is normal, but it stains, so keep the cloth close.|If the same radiator collects air every month, call a plumber.}
+@ {Looking after a wooden board|Cutting boards: washing and oiling|Wooden cutting board care}
+= {Never in the dishwasher, oil once a month.|How to keep a board for twenty years.}
+{A good board lasts for decades if it stays out of the dishwasher.|Wood does not like two things: long baths and hot air.}
+## {Every day|After each use}
+- {Wash it by hand with warm water and a little soap|Warm water, a drop of soap, a quick rinse}
+- {Wash both sides, or it will bend|Wet both sides, not only the dirty one}
+- {Let it dry standing up|Dry it upright, not flat on the table}
+## {Once a month|Oiling}
++ {Make sure the board is completely dry|Start with a dry board, best after a night in the rack}
++ {Rub in food grade mineral oil with a cloth|Spread food safe mineral oil with a paper towel}
++ {Leave it overnight and wipe off the rest|Wipe off what is left in the morning}
+{Do not use olive or sunflower oil, they turn sticky and start to smell.|Cooking oil is a bad choice, because it goes rancid.} {|For onion smell, rub the board with coarse salt and half a lemon.|Salt and lemon remove most smells.}
+? {Deep cuts can be sanded: first 120 grit, then 220, then oil again.|Keep a separate board for raw meat.}
+@ {Backing up family photos|Photo backup, the simple way|Where our photos are kept}
+= {Three copies, two kinds of storage, one of them somewhere else.|A routine that takes ten minutes a month.}
+{Every disk fails one day, and it never picks a good one.|The question is not whether a disk will fail, but whether it matters when it does.} {So we keep three copies of everything that cannot be made again.|That is why the photos live in three places.}
+## The three copies
++ {The computer in the living room|The laptop, where new photos arrive}
++ {An external disk in the drawer|An external disk that is plugged in once a month}
++ {A second disk at our parents' house|Another disk, kept at a relative's place}
+## Once a month
+- {Copy new photos from the phones to the folder of this year|Empty the phones into the folder of the current year}
+- {Plug in the disk, copy the folder, unplug it again|Connect the disk, copy, disconnect}
+- {Open three random pictures from the copy|Check a few files on the disk, not only the size of the folder}
+{The disks change places at every family visit.|We swap the two disks at Christmas and in summer.} {|Label them with a date, or you will mix them up.|A paper label with the date saves a lot of guessing.}
+? {A copy that was never opened is only a hope.|Buy the disks in different years, so that they do not get old together.}
+@ {Sharpening kitchen knives|Knives: how to sharpen them|Kitchen knives and the whetstone}
+= {A 1000 grit stone, a steady angle and ten quiet minutes.|How to use a whetstone without ruining a knife.}
+{A dull knife is more dangerous than a sharp one, because it needs force and slips.|If a tomato is crushed instead of cut, it is time.} {Twice a year is enough for a home kitchen.|For us it is every three or four months.}
+## You need
+- {A whetstone, 1000 grit on one side and 3000 or more on the other|A two sided whetstone}
+- {A towel, so that the stone does not move|A damp towel under the stone}
+## Steps
++ {Soak the stone in water for ten minutes if its manual says so|Wet the stone}
++ {Hold the blade at about 15 to 20 degrees|Keep an angle of about 15 to 20 degrees, roughly two coins under the back of the blade}
++ {Move the whole edge over the coarse side until you feel a small burr|Work on one side until there is a fine burr on the other}
++ {Turn the knife over and do the same number of strokes|Repeat on the other side}
++ {Finish on the fine side with light pressure|A few light strokes on the fine side}
++ {Wash the knife and test it on paper|Rinse, dry and try it on a sheet of paper}
+? {The angle matters less than keeping it the same.|Slow and even is better than fast.} {Serrated bread knives need another tool, leave them alone.|Do not try this with a bread knife.}
+? {Knives stay sharp longer on wood than on glass or stone boards.|Never leave knives loose in the drawer, the edge suffers first.}
+@ {Bicycle chain care|Cleaning a bicycle chain|Bicycle: chain and when to replace it}
+= {Wipe, clean, dry, one drop per link.|A quiet chain lasts twice as long.}
+{A dirty chain wears out the expensive parts first.|Most of the noise a bicycle makes comes from a dry chain.} {After rain or about every 200 kilometres it needs attention.|Do this every few weeks, and always after a wet ride.}
+## Steps
++ {Wipe the chain with a dry rag while turning the pedals backwards|Hold a rag around the chain and turn the pedals}
++ {Brush on degreaser and leave it for five minutes|Clean it with degreaser and an old toothbrush}
++ {Rinse and let it dry completely|Wipe it off and wait until the chain is dry}
++ {Put one drop of oil on every link|Oil each link, one drop is enough}
++ {Wait ten minutes and wipe off everything on the outside|Wipe the outside, because oil there only collects dust}
+## When to replace it
+{Twelve full links of a new chain measure 304.8 mm. At about 306.5 mm it is time for a new one.|Use a chain gauge. At 0.5 percent wear, order a new chain.} {A worn chain ruins the cassette, which costs three times as much.|Waiting longer means buying the cassette as well.}
+? {Do not use thick household oil.|Wet weather oil in winter, dry lubricant in summer.}
+@ {Removing stains|Stains: what works|Stain list}
+= {A short list for the most common accidents.|What to do in the first five minutes.}
+{Rule one: blot, do not rub.|The first five minutes matter more than any product.} {Rule two: try it on a hidden spot first.|Test everything on the inside of a seam.}
+## {The list|By type}
+- {Coffee and tea: cool water, then a little white vinegar|Coffee: rinse with cool water from the back of the fabric}
+- {Red wine: blot, cover with salt, wash later|Red wine: blot and pour on sparkling water}
+- {Grease: dish soap, ten minutes, warm water|Oil and butter: a drop of dish soap before washing}
+- {Blood: cold water only, never hot|Blood: soak in cold water with salt}
+- {Grass: rubbing alcohol on a cotton pad|Grass: a paste of baking soda and water}
+- {Candle wax: let it get hard, scrape, then iron through paper|Wax: put it in the freezer first, then scrape}
+{Do not put the thing in the dryer until the stain is gone. Heat makes it permanent.|Check before drying: what survives the dryer usually stays.} {|Silk and wool go to the cleaner.|Wool and silk are not on this list on purpose.}
+? {Never mix bleach with vinegar or any other cleaner.|If two products did not help, stop. The third one usually damages the fabric.}
 EOF
         projects) cat <<'EOF' ;;
-Bookshelf|A narrow shelf for the hallway, made from leftover boards. Done, and only slightly crooked.
-Balcony garden|Herbs in old wooden boxes. The mint took over in the second month.
-City maps|Collecting old paper maps and marking the streets that no longer exist.
-Kitchen timer|A wooden box with one knob and a bell. It works but needs a nicer case.
-Family recipes|Typing up handwritten cards before the ink fades. About half of them are finished.
-Bird log|A notebook of birds seen from the window. Fourteen kinds so far.
-Desk lamp|Put a new cord on an old lamp and painted the base green.
-Bicycle|New chain, new brake pads, same old squeak.
+@ {Hallway bookshelf|A narrow bookshelf|Bookshelf for a narrow hallway}
+= {Eighteen centimetres deep, made from leftover boards.|A shelf for the place where nothing fits.}
+{Our hallway is just over a metre wide, so every shelf from a shop is too deep.|There was an empty wall in the hallway and no furniture that would fit.} {Paperbacks need only 12 centimetres, and most other books are fine with 18.|I measured the books first and built the shelf around them.}
+## {How it is made|Construction}
+- {Pine boards, 18 mm thick, left over from a bed|Leftover pine boards}
+- {Grooves for the shelves, no visible screws|Shelves sit in shallow grooves with glue}
+- {Two coats of hard wax oil|Oil, sanding, oil again}
+{The slowest part was cutting the grooves by hand.|Everything took three weekends, and one of them was only sanding.} {The second side went twice as fast as the first.|I would use a router next time.}
+? {It is fixed to the wall in two places, because it is tall and not deep.|One corner is two millimetres off. You can see it if I show you.}
+## Result
+{It holds about 140 books and nobody walks into it.|It has been full since the first day.} {The lowest shelf turned out to be for shoes.|There is already a request for a second one.}
+@ {Kitchen timer|A timer with one knob|Wooden kitchen timer}
+= {One knob, one bell and no menu.|A box that does a single thing.}
+{I wanted a timer that works with wet hands.|The timer on the oven has five buttons, and I never remember which one stops it.} {So this one has a knob on the front and nothing else.|This one has a single knob: turn it, and it counts.}
+## {Inside|Parts}
+- {A small microcontroller board|A cheap microcontroller}
+- {A rotary knob and a ring of twelve lights|A knob with clicks and twelve small lights, one for every five minutes}
+- {A real bell from an old alarm clock|A small brass bell with a hammer}
+- {Two AA batteries that last for about a year|Batteries, because there is no free socket near the stove}
+{The first version was accurate and impossible to hear.|My first bell could be heard two floors down.} {It took four attempts to find a sound that is clear but not rude.|A piece of felt on the hammer fixed that.}
+? {The case is walnut, cut from a broken drawer.|The box is made of beech and closed with four magnets.}
+## {Status|Now}
+{It is used every day.|It has cooked a few hundred eggs by now.} {The next version will be able to count two things at once.|I would like to make the box a little smaller.}
+@ {Streets that are gone|Old city maps|A collection of city maps}
+= {Marking the streets that no longer exist.|What five old maps say about one town.}
+{It began with a map from a flea market, printed in the thirties.|Somebody left a box of old maps next to the bins, and I could not leave it there.} {Half of the street names on it meant nothing to me.|One street on it ran straight through the place where the station is now.}
+{Now there are five maps from different decades.|The collection has grown to five sheets.} I {compare them on tracing paper|lay tracing paper over them} and mark {what disappeared|everything that has moved or vanished}.
+## {Found so far|Finds}
+- {Eleven streets that no longer exist|Eleven lost streets}
+- {A canal that is a car park today|A canal under a car park}
+- {Two bridges in places where there is no water|A tram line that ended in a field}
+? {The city archive is open to everyone on Thursdays, and the people there are very kind.|Neighbours remember more than the archive does, but in a different order.}
+## {Next steps|What is next}
+{I want to walk every lost street and take one photo at each end.|The plan is one large sheet with all decades in different colours.} {About a third is done.|This will take another year, and that is fine.}
+@ {Family recipes|The recipe book|A book of family recipes}
+= {Typing up handwritten cards before the ink fades.|Sixty cards, three handwritings and many stains.}
+{My grandmother kept her recipes on cards in a biscuit tin.|There is a tin with about sixty recipe cards, and the oldest ones are hard to read.} {The best cards are the ones with the most stains.|You can tell the good recipes by the butter on them.}
+## {The work|How it goes}
++ {Scan both sides of every card|Photograph each card in daylight}
++ {Type the text exactly as it is written|Copy the text word for word}
++ {Cook it once and add what is missing|Cook it and write down the real amounts}
+{Step three takes the longest.|The third step is the reason this takes years.} {Flour until it is enough is not a measurement, but it was the only one she used.|Many cards say bake until done and nothing more.}
+? {Two recipes turned out to be the same cake with different names.|One card is only a shopping list from 1974. It stays.}
+## Status
+{Thirty-four cards are finished.|A little more than half is done.} {At the end it will be a small printed book, one copy for each cousin.|When it is ready, I will have a few copies printed and bound.}
+@ {Balcony planters|Planters for a windy balcony|Three wooden planters}
+= {Boxes that survive wind, rain and mint.|Larch, stainless screws and a lot of holes.}
+{Plastic pots did not survive the second winter on our balcony.|The balcony faces west, and the wind knocks over everything that is not heavy.} {So I built three long boxes that hook onto the railing.|The answer was three low, long boxes with a wide base.}
+## {Materials|Made from}
+- {Larch boards, untreated|Larch, because it can stay outside without paint}
+- {Stainless steel screws|Stainless screws, the ordinary ones left black marks}
+- {Pond liner on the inside|A lining of pond foil}
+- {Expanded clay at the bottom|Three centimetres of clay pebbles for drainage}
+{I forgot the drainage holes at first and made a small swamp.|The first box had four holes. It needed twelve.} {After that everything grew.|The second and third box went together in one afternoon.}
+? {Mint needs a box of its own, or in August there will be only mint.|Rosemary and thyme share a box, and mint lives alone for good reasons.}
+## {After two summers|Result}
+{The wood has turned silver grey and looks better than on the first day.|The boxes are grey now, straight and still tight.} {I would only make them a little deeper.|One screw had to be replaced, and that is all.}
+@ {Desk lamp|An old desk lamp|Restoring a desk lamp}
+= {A flea market find with a new cord and a green base.|From a box of scrap to the reading corner.}
+{I found it in a box under a flea market table, without a shade and with half a cord.|The lamp cost three euros, and the seller looked relieved.} {It is probably from the fifties.|There is no label, but the switch looks like the sixties.}
+## {What was done|Work}
++ {Taken apart and photographed at every step|Taken apart, with every screw in a labelled cup}
++ {Rust removed with a brush and vinegar|Old paint and rust taken off}
++ {New cord, plug and socket, checked by an electrician|New electrical parts, tested by an electrician friend}
++ {Base painted dark green|Two thin coats of dark green paint}
+{The joint in the arm was the hard part, because it no longer held any weight.|The arm kept sinking, so there is a new spring washer in the joint.} {Now it stays where I put it.|It holds now, even with a heavier bulb.}
+? {The shade comes from another lamp. Nobody has noticed so far.|I made the shade from thin sheet metal. It took three tries.}
+{It stands next to the armchair and is on every evening.|It is my reading lamp now.} {There are two more in the cellar.|I have promised not to buy another one this year.}
+@ {Bird log|Birds from the kitchen window|A year of birds}
+= {A notebook, a window and seventeen kinds so far.|Counting visitors for a year.}
+{There is a birch in front of the kitchen window, and something is always moving in it.|It started with one bird that I could not name.} {I began to write down what I see while the coffee is brewing.|Since then a notebook and a pencil have been lying on the windowsill.}
+## Rules
+- {Ten minutes every morning, not more|Only during breakfast}
+- {Only what I can see from the window|The window stays closed, and nobody is chased}
+- {If I am not sure, I write a question mark|No guessing: a question mark is a valid entry}
+## {So far|The list}
+{Seventeen kinds, and the great tit wins every month.|Seventeen kinds. Sparrows and great tits are far ahead of everyone else.} {The rarest guest was a waxwing in January. It stayed for four minutes.|Once a woodpecker came, looked at the birch and left.}
+? {In June it gets quiet, because everyone is busy.|The feeder is empty in summer on purpose, there is enough food outside.}
+{At the end of the year I will draw one big chart.|The plan is a poster with one line per month.} {My neighbour across the yard keeps a list too, and we compare them on Sundays.|Two pages are missing because of a coffee accident.}
 EOF
-        *) cat <<'EOF' ;;
-Now|Spending less time at the desk and more time outside.
-Reading|Mostly short stories, plus one long history book I keep putting down and picking up again.
-Kitchen|Learning to bake bread. The third loaf was almost good.
-Weekends|Long walks along the river, and usually the bus back.
-Music|Old records in the evening, the radio in the morning.
-Garden|Two tomato plants, some basil, and a lemon tree that has never produced a lemon.
-Photos|One picture a day. Most of them are deleted at the end of the month.
-Languages|Slowly working through a phrase book, one page before breakfast.
+        about-blog) cat <<'EOF' ;;
+{I'm [author], and this is my small corner of the internet.|My name is [author]. I write here when something is worth remembering.}
+{During the day I work in an office|I work at a school|I work in a small print shop}, and {in the evenings I cook, fix things and go for walks|the rest of the time I bake, repair things and walk a lot}. {Most posts are about that.|That is what most of these posts are about.}
+## {How this site works|About the site}
+{There is no schedule.|New posts appear when they are ready.} {Sometimes there are two in a week and then nothing for two months.|A month of silence is normal.} {These are plain pages without comments or a newsletter.|There is nothing to sign up for and nothing to buy.}
+? {Everything here comes from my own experience, including the mistakes.|If something worked for me, it may not work for you. Bread is like that.}
+{Thank you for reading.|Thanks for stopping by.}
 EOF
-    esac | shuf -n 4
+        about-wiki) cat <<'EOF' ;;
+{This started as a paper notebook in a kitchen drawer.|These pages began as notes on the fridge door.} {When the notebook got lost, the useful parts moved here.|At some point the door was full, so the notes moved here.}
+{[author] keeps it tidy, and the rest of the family adds to it.|It is kept by [author] and whoever is at home that week.}
+## {Rules|How pages are written}
+- {One page, one job|Each page covers a single job}
+- {Tools first, then the steps|Say what you need before the first step}
+- {Mistakes are worth writing down too|Write down what went wrong as well}
+{Pages change when somebody does the job again and finds a better way.|We correct a page the next time we do the job.} {If a page and the manual disagree, trust the manual.|When in doubt, the manual wins.}
+? {Everything here was tried at home at least once.|These are notes, not professional advice.}
+EOF
+        about-projects) cat <<'EOF' ;;
+{I'm [author], and I like finishing things.|My name is [author]. I make things in a small room that used to be a pantry.} {This page shows the ones that worked out.|Here are the projects that got finished, and a few that almost did.}
+{I am not a professional. I learn from books, neighbours and mistakes.|None of this is my job, which is exactly why I like it.} {There is usually one project at a time, mostly at weekends.|I try to finish one thing before starting the next. I try.}
+## {Tools|What I use}
+- {Hand tools, most of them older than me|A few good hand tools}
+- {A cordless drill and a small saw|One drill, one saw and many clamps}
+- {Leftover wood from a joiner around the corner|Offcuts from the timber yard}
+{Nothing here is for sale, but you are welcome to copy any idea.|I do not take orders. Feel free to build your own version.}
+? {The notes are short on purpose. The photos stay in the family album.|If a project is missing, it is probably still under the table.}
+EOF
+    esac
 }
 
-site_html() { # домен вид(personal|notes|projects)
-    local h p title ago=0 lead
-    case $2 in
-        notes) title=Notes lead=$(shuf -n 1 -e "Short notes, newest first." "Things I wrote down so I would not forget them." "Small notes to my future self.") ;;
-        projects) title=Projects lead=$(shuf -n 1 -e "Things I make in my spare time." "Small projects, mostly for myself." "A short list of finished and unfinished work.") ;;
-        *) title=Hello lead=$(shuf -n 1 -e "A small page about ordinary things." "This page changes slowly." "Thanks for stopping by.") ;;
-    esac
-    cat <<EOF
+spin() { # текст с {вариантами} → $SPUN
+    local re='\{([^{}]*)\}' all one
+    SPUN=$1
+    while [[ $SPUN =~ $re ]]; do
+        all=${BASH_REMATCH[0]}
+        IFS='|' read -ra one <<<"${BASH_REMATCH[1]}"
+        SPUN=${SPUN%%"$all"*}${one[RANDOM % ${#one[@]}]}${SPUN#*"$all"}
+    done
+}
+
+site_body() { # строки site_text со стандартного ввода → HTML в $BODY
+    local line tag list=""
+    BODY=""
+    while IFS= read -r line; do
+        if [[ $line == '? '* ]]; then
+            ((RANDOM % 5)) || continue
+            line=${line#'? '}
+        fi
+        spin "${line//'[author]'/$author}"
+        SPUN=${SPUN%" "}
+        case $SPUN in '- '*) tag=ul ;; '+ '*) tag=ol ;; *) tag="" ;; esac
+        if [[ $tag != "$list" ]]; then BODY+=${list:+"</$list>"$'\n'}${tag:+"<$tag>"$'\n'}; list=$tag; fi
+        case $SPUN in
+            '') ;;
+            '## '*) BODY+="<h2>${SPUN#'## '}</h2>"$'\n' ;;
+            '- '* | '+ '*) BODY+="<li>${SPUN:2}</li>"$'\n' ;;
+            *) BODY+="<p>$SPUN</p>"$'\n' ;;
+        esac
+    done
+    BODY+=${list:+"</$list>"$'\n'}
+}
+
+site_name() { # домен → $REPLY: имя для заголовков, из notes.example.com — Example
+    local part name="" words word skip='^xn--|^[0-9-]+$|vpn|vless|prox|tunnel|xray|v2ray|wired|mieru|clash'
+    local -a parts
+    IFS=. read -ra parts <<<"${1%.*}"
+    for part in "${parts[@]}"; do # самая длинная часть: www, blog и co из co.uk именем не станут
+        if [[ $part =~ $skip ]]; then continue; fi
+        if ((${#part} >= ${#name})); then name=$part; fi
+    done
+    if [[ -z $name ]]; then any larkspur millbrook halden ashcombe fernhill rowan; name=$REPLY; fi
+    IFS=- read -ra words <<<"$name"
+    name=""
+    for word in "${words[@]}"; do name+="${name:+ }${word^}"; done
+    REPLY=$name
+}
+
+site_link() { # адрес текст текущий_адрес — пункт меню
+    local on=""
+    [[ $1 != "$3" ]] || on=' aria-current="page"'
+    printf '<a href="%s"%s>%s</a>\n' "$1" "$on" "$2"
+}
+
+site_page() { # website|article адрес заголовок описание дата; содержимое в $BODY
+    local file=$out$2 head="$3 $sep $site"
+    [[ $file != */ ]] || file+=index.html
+    [[ $2 != / ]] || head="$site $sep $tagline"
+    mkdir -p "${file%/*}"
+    {
+        cat <<EOF
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>$title — $1</title>
-<link rel="stylesheet" href="/style.css">
+<title>$head</title>
+<meta name="description" content="$4">
+<meta property="og:type" content="$1">
+<meta property="og:site_name" content="$site">
+<meta property="og:title" content="$3">
+<meta property="og:description" content="$4">
+<meta property="og:url" content="https://$domain$2">
+<link rel="canonical" href="https://$domain$2">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header>
-<h1>$title</h1>
-<p>$lead</p>
-</header>
-<main>
+<a class="brand" href="/">$site</a>
+<nav>
 EOF
-    while IFS='|' read -r h p; do
-        printf '<article>\n<h2>%s</h2>\n' "$h"
-        if [[ $2 == notes ]]; then
-            ago=$((ago + $(rnd 6 45)))
-            printf '<p><time datetime="%s">%s</time></p>\n' "$(date -d "-$ago days" +%F)" "$(date -d "-$ago days" '+%-d %B %Y')"
-        fi
-        printf '<p>%s</p>\n</article>\n' "$p"
-    done < <(site_text "$2")
-    cat <<EOF
-</main>
-<footer>$1, $(date +%Y)</footer>
-</body>
-</html>
-EOF
+        site_link / Home "$2"
+        site_link "$list" "$label" "$2"
+        site_link "$about" About "$2"
+        printf '</nav>\n</header>\n<main>\n%s</main>\n<footer>%s</footer>\n</body>\n</html>\n' "$BODY" "$foot"
+    } >"$file"
+    map+="<url><loc>https://$domain$2</loc><lastmod>$5</lastmod></url>"$'\n'
+}
+
+site_build() { # папка домен вид(blog|wiki|projects) — весь сайт: 6-8 страниц и ещё четыре файла
+    local out=$1 domain=$2 kind=$3 site name author sep tagline home lead label section list about dir ext foot map=""
+    local BODY SPUN REPLY line n=0 i k ago=0 day hue stamp format='%-d %B %Y'
+    local -a title=() text=() raw=() order=() page=() iso=() when=()
+    while IFS= read -r line; do
+        case $line in
+            '@ '*) n=${#title[@]}; spin "${line#'@ '}"; title[n]=$SPUN; raw[n]="" ;;
+            '= '*) spin "${line#'= '}"; text[n]=$SPUN ;;
+            *) raw[n]+=$line$'\n' ;;
+        esac
+    done < <(site_text "$kind")
+    n=$(rnd 3 5)
+    mapfile -t order < <(shuf -i "0-$((${#title[@]} - 1))" -n "$n")
+
+    any Anna Marta Tom Peter Nina Lucas Helen Martin Eva Simon Clara Jonas Ruth Daniel; author=$REPLY
+    any — '|' · -; sep=$REPLY
+    site_name "$domain"; name=$REPLY
+    case $kind in
+        blog)
+            any "$name" "$name Journal" "$name Notes" "$name Diary"; site=$REPLY
+            any blog posts journal; section=$REPLY
+            any Archive "All posts" Posts; label=$REPLY
+            spin "{small notes about ordinary days|a personal journal|bread, walks and repairs}"; tagline=$SPUN
+            spin "{Hello|Recent posts|Latest writing}"; home=$SPUN
+            spin "{I'm $author. I write about small things: cooking, repairs, walks and books.|Short posts about ordinary life, newest first.|A slow journal about cooking, fixing things and walking.}"; lead=$SPUN
+            stamp="" ;;
+        wiki)
+            any "$name Handbook" "$name Wiki" "$name Home Guide"; site=$REPLY
+            any docs guide pages; section=$REPLY
+            any "All pages" Contents Index; label=$REPLY
+            spin "{short guides for the house|how we do things at home|a household handbook}"; tagline=$SPUN
+            spin "{Welcome|Start here|Household guides}"; home=$SPUN
+            spin "{Short instructions for jobs that come up a few times a year.|One page per job: what you need, the steps, and what can go wrong.|Things we kept forgetting, written down once.}"; lead=$SPUN
+            stamp="Updated " ;;
+        *)
+            any "$name Projects" "$name Workshop" "$name Studio"; site=$REPLY
+            any projects work things; section=$REPLY
+            any "All projects" Projects Work; label=$REPLY
+            spin "{things made at weekends|small projects, slowly finished|a home workshop}"; tagline=$SPUN
+            spin "{Things I make|Selected projects|Recent work}"; home=$SPUN
+            spin "{I'm $author. These are the things I build, repair and collect in my spare time.|Wood, paper, old lamps and a few electronics.|A small collection of finished and almost finished projects.}"; lead=$SPUN
+            stamp="" format='%B %Y' ;;
+    esac
+    [[ $site != "$name $name" ]] || site=$name
+    any "&copy; $(date +%Y) $site" "$site, $(date +%Y)" "$author, $(date +%Y)"; foot=$REPLY
+    case $((RANDOM % 3)) in # вид адресов
+        0) dir=/ ext=.html list=/$section.html about=/about.html ;;
+        1) dir=/$section/ ext=.html list=/$section/ about=/about.html ;;
+        *) dir=/$section/ ext=/ list=/$section/ about=/about/ ;;
+    esac
+
+    for ((i = 0; i < n; i++)); do
+        k=${order[i]} ago=$((ago + $(rnd 5 55)))
+        IFS='|' read -r line day < <(date -d "-$ago days" "+%F|$format")
+        iso[i]=$line when[i]="$stamp<time datetime=\"$line\">$day</time>"
+        line=${title[k],,}; line=${line//[^a-z0-9]/-}
+        while [[ $line == *--* ]]; do line=${line//--/-}; done
+        page[i]=$dir$line$ext
+    done
+
+    for ((i = 0; i < n; i++)); do
+        k=${order[i]}
+        site_body <<<"${raw[k]}"
+        BODY="<article>"$'\n'"<h1>${title[k]}</h1>"$'\n'"<p class=\"meta\">${when[i]}</p>"$'\n'"$BODY</article>"$'\n'
+        if ((i + 1 < n)); then line="Next: <a href=\"${page[i + 1]}\">${title[order[i + 1]]}</a>"
+        else line="<a href=\"$list\">$label</a>"; fi
+        BODY+="<p class=\"next\">$line</p>"$'\n'
+        site_page article "${page[i]}" "${title[k]}" "${text[k]}" "${iso[i]}"
+    done
+
+    BODY="<h1>$label</h1>"$'\n'"<ul class=\"list\">"$'\n'
+    for ((i = 0; i < n; i++)); do BODY+="<li><a href=\"${page[i]}\">${title[order[i]]}</a> <span class=\"meta\">${when[i]}</span></li>"$'\n'; done
+    BODY+="</ul>"$'\n'
+    site_page website "$list" "$label" "$label: $tagline." "${iso[0]}"
+
+    site_body < <(site_text "about-$kind")
+    BODY="<h1>About</h1>"$'\n'$BODY
+    spin "{Who writes this and why.|A few words about this site.|About $author and these pages.}"
+    site_page website "$about" About "$SPUN" "${iso[n - 1]}"
+
+    BODY="<h1>$home</h1>"$'\n'"<p class=\"lead\">$lead</p>"$'\n'"<div class=\"$kind\">"$'\n'
+    for ((i = 0; i < n; i++)); do
+        if [[ $kind == blog ]] && ((i == 3)); then break; fi
+        k=${order[i]}
+        BODY+="<article>"$'\n'"<h2><a href=\"${page[i]}\">${title[k]}</a></h2>"$'\n'"<p class=\"meta\">${when[i]}</p>"$'\n'"<p>${text[k]}</p>"$'\n'"</article>"$'\n'
+    done
+    BODY+="</div>"$'\n'
+    site_page website / "$site" "$lead" "${iso[0]}"
+
+    hue=$(rnd 0 359)
+    site_css "$hue" >"$out/style.css"
+    site_icon "$site" "$hue" >"$out/favicon.svg"
+    # Поиску сайт не нужен: по одинаковым фразам нашлись бы все такие сайты сразу
+    printf 'User-agent: *\nDisallow: /\n' >"$out/robots.txt"
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n%s</urlset>\n' "$map" >"$out/sitemap.xml"
 }
 
 site_css() { # оттенок 0-359
-    local fonts=('Georgia, "Times New Roman", serif' 'system-ui, "Segoe UI", Roboto, sans-serif' '"Helvetica Neue", Arial, sans-serif')
+    local REPLY font head light dark width round line
+    width=$(rnd 38 48) round=$(rnd 0 12) line=$(rnd 1 3)
+    any 'Georgia, "Times New Roman", serif' 'system-ui, "Segoe UI", Roboto, sans-serif' '"Helvetica Neue", Arial, sans-serif' \
+        'Charter, Cambria, serif' 'Verdana, Geneva, sans-serif' '"Trebuchet MS", "Gill Sans", sans-serif' '"Palatino Linotype", Palatino, serif'
+    font=$REPLY
+    any "$font" "$font" 'Georgia, serif' 'system-ui, sans-serif'; head=$REPLY
+    any "--bg: hsl($1, 25%, 98%); --card: #fff" "--bg: #fff; --card: hsl($1, 30%, 97%)" "--bg: hsl($((($1 + 40) % 360)), 30%, 95%); --card: hsl($1, 30%, 99%)"
+    light="$REPLY; --fg: #26282c; --mute: #62666d; --link: hsl($1, 60%, 30%); --line: hsl($1, 25%, 84%)"
+    dark="--bg: hsl($1, 12%, 11%); --card: hsl($1, 12%, 15%); --fg: #d9dbde; --mute: #9a9ea5; --link: hsl($1, 50%, 74%); --line: hsl($1, 12%, 26%)"
+    case $((RANDOM % 4)) in # светлый, тёмный или как в системе посетителя
+        0) printf ':root { %s; }\n' "$light" ;;
+        1) printf ':root { color-scheme: dark; %s; }\n' "$dark" ;;
+        *) printf ':root { %s; }\n@media (prefers-color-scheme: dark) { :root { %s; } }\n' "$light" "$dark" ;;
+    esac
     cat <<EOF
-body { margin: 0 auto; max-width: $(rnd 34 46)rem; padding: $(rnd 2 5)rem 1.25rem; font: 1.0625rem/1.$(rnd 5 7) ${fonts[$(rnd 0 2)]}; color: #26282c; background: hsl($1, 25%, 98%); }
-h1 { margin: 0; font-size: 1.$(rnd 6 9)rem; color: hsl($1, 45%, 32%); }
-h2 { margin: 0; font-size: 1.$(rnd 1 3)rem; }
-p { margin: .4rem 0; }
-header { padding-bottom: 1rem; border-bottom: $(rnd 1 3)px solid hsl($1, 30%, 82%); }
-article { margin: 1.$(rnd 4 9)rem 0 0; }
-time, footer { color: #6b6f76; font-size: .9rem; }
-footer { margin-top: 3rem; }
-@media (prefers-color-scheme: dark) {
-  body { color: #d9dbde; background: hsl($1, 12%, 11%); }
-  h1 { color: hsl($1, 45%, 72%); }
-  header { border-color: hsl($1, 15%, 28%); }
-  time, footer { color: #9a9ea5; }
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--fg); background: var(--bg); font: 1.0$(rnd 0 9)rem/1.$(rnd 55 75) $font; overflow-wrap: break-word; }
+header, main, footer { padding: 1.5rem max(1.25rem, calc(50% - $((width / 2))rem)); }
+h1, h2, .brand { font-family: $head; line-height: 1.25; }
+h1 { margin: 0 0 .5rem; font-size: 1.$(rnd 7 9)rem; }
+h2 { margin: 1.75rem 0 .25rem; font-size: 1.$(rnd 2 3)rem; }
+p, ul, ol { margin: .6rem 0; }
+li { margin: .25rem 0; }
+a { color: var(--link); }
+header { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; align-items: baseline; }
+.brand { font-size: 1.2rem; font-weight: 700; color: inherit; text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: .25rem 1.1rem; }
+nav a { text-decoration: none; }
+nav a:hover, nav a[aria-current] { text-decoration: underline; }
+.lead { font-size: 1.1rem; color: var(--mute); }
+.meta, footer { color: var(--mute); font-size: .9rem; }
+.list { padding: 0; list-style: none; }
+.list li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1rem; margin: 0; padding: .5rem 0; border-bottom: 1px solid var(--line); }
+.next { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.wiki, .projects { display: grid; gap: 1rem; margin-top: 1.5rem; }
+.wiki article, .projects article { padding: 1rem 1.2rem; background: var(--card); border: 1px solid var(--line); border-radius: ${round}px; }
+.wiki h2, .projects h2 { margin-top: 0; }
+.projects { grid-template-columns: repeat(auto-fit, minmax(min(100%, $(rnd 15 19)rem), 1fr)); }
+EOF
+    case $((RANDOM % 4)) in # расположение шапки
+        0) printf 'header { justify-content: space-between; border-bottom: %spx solid var(--line); }\n' "$line" ;;
+        1) printf 'header { flex-direction: column; align-items: center; text-align: center; padding-top: 2.5rem; }\nfooter { text-align: center; }\n' ;;
+        2) printf 'header { justify-content: space-between; background: hsl(%s, 45%%, 28%%); }\nheader a, .brand { color: #fff; }\n' "$1" ;;
+        *) cat <<EOF ;;
+header { border-bottom: ${line}px solid var(--line); }
+@media (min-width: 60rem) {
+  body { display: grid; grid-template: "side main" 1fr "side foot" auto / 14rem minmax(0, ${width}rem); justify-content: center; min-height: 100vh; }
+  header { grid-area: side; flex-direction: column; justify-content: flex-start; padding: 2.5rem 1.25rem; border-bottom: 0; border-right: ${line}px solid var(--line); }
+  header nav { flex-direction: column; }
+  main { grid-area: main; padding: 2.25rem 2.5rem; }
+  footer { grid-area: foot; padding: 1.5rem 2.5rem; }
 }
 EOF
+    esac
 }
 
-site_icon() { # домен оттенок
-    local l=${1:0:1}
+site_icon() { # имя сайта, оттенок
     cat <<EOF
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="$(rnd 3 16)" fill="hsl($2, 45%, 38%)"/><text x="16" y="22" font-family="sans-serif" font-size="18" text-anchor="middle" fill="#fff">${l^^}</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="$(rnd 0 16)" fill="hsl($2, 45%, 38%)"/><text x="16" y="22" font-family="sans-serif" font-size="18" text-anchor="middle" fill="#fff">${1:0:1}</text></svg>
 EOF
 }
 
 # /var/www тоже: при нашем umask install создал бы её закрытой для nginx. Права готовой папки не меняем
 site_dirs() { [[ -d ${SITE_ROOT%/*} ]] || install -d -m 0755 "${SITE_ROOT%/*}"; install -d -m 0755 "$SITE_ROOT" "$@"; }
 
-# Готовый сайт не трогаем: там могут быть свои файлы, и страница не должна меняться при каждом запуске
+# Готовый сайт не трогаем: там могут быть свои файлы, и страницы не должны меняться при каждом запуске
 site_create() { # домен
-    local d=$SITE_ROOT/$1 hue
+    local d=$SITE_ROOT/$1 tmp f REPLY
     [[ ! -f $d/index.html ]] || return 0
-    hue=$(rnd 0 359)
-    [[ -d $d ]] || tx_undo "site_rmdir $1"
+    tmp=$(mktemp -d)
+    tx_undo "rm -rf -- $tmp"
+    tx_undo "site_rmdir $1"
+    any blog wiki projects
+    site_build "$tmp" "$1" "$REPLY"
     site_dirs "$d" || die "не создалась папка $d (место на диске?)"
-    if put "$d/style.css" 0644 root:root < <(site_css "$hue"); then :; fi
-    if put "$d/favicon.svg" 0644 root:root < <(site_icon "$1" "$hue"); then :; fi
-    # Поиску страница не нужна: по одинаковым фразам нашлись бы все такие сайты сразу
-    if put "$d/robots.txt" 0644 root:root <<<$'User-agent: *\nDisallow: /'; then :; fi
-    if put "$d/index.html" 0644 root:root < <(site_html "$1" "$(shuf -n 1 -e personal notes projects)"); then :; fi
-    ok "Сайт создан: $d"
+    # Вложенные папки по одной: иначе install -d даст промежуточным права по umask, и nginx в них не войдёт
+    while IFS= read -r f; do site_dirs "$d/$f" || die "не создалась папка $d/$f"; done < <(find "$tmp" -mindepth 1 -type d -printf '%P\n' | sort)
+    while IFS= read -r f; do
+        if put "$d/$f" 0644 root:root <"$tmp/$f"; then :; fi
+    done < <(find "$tmp" -mindepth 1 -type f ! -path "$tmp/index.html" -printf '%P\n'; echo index.html) # главная последней: без неё сайт не готов
+    rm -rf -- "$tmp"
+    ok "Сайт создан: $d, страниц: $(find "$d" -name '*.html' | wc -l)"
 }
 
-site_rmdir() { rmdir "$SITE_ROOT/$1" "$SITE_ROOT" 2>/dev/null || true; } # только пустые
+site_rmdir() { # только пустые папки
+    find "$SITE_ROOT/$1" -type d -empty -delete 2>/dev/null || true
+    rmdir "$SITE_ROOT" 2>/dev/null || true
+}
 site_back() { [[ -d $SITE_ROOT/$1 ]] || { site_dirs; cp -a -- "$2" "$SITE_ROOT/$1"; }; } # домен копия — для отката
 
 site_remove() { # домен — только наша папка этого домена. Копия остаётся среди резервных
@@ -924,7 +1417,12 @@ resync_nginx() { nginx -t && systemctl reload-or-restart nginx; }
 # Все настройки nginx, кроме нашего файла
 nginx_others() { nginx -T 2>/dev/null | awk -v ours="$NGX" '/^# configuration file /{f=$4; sub(/:$/,"",f)} f!=ours'; }
 
-nginx_has_reject() { dpkg --compare-versions "$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')" ge 1.19.4; }
+nginx_version() { # ещё не установлен — та, которую поставит apt
+    if command -v nginx >/dev/null; then nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p'
+    else apt-cache policy nginx 2>/dev/null | sed -n 's/^ *Candidate: *\([0-9.]*\).*/\1/p'; fi
+}
+nginx_ge() { dpkg --compare-versions "$(nginx_version)" ge "$1"; } # версия не старше
+nginx_has_reject() { nginx_ge 1.19.4; }
 
 render_nginx_http() { # домен
     cat <<EOF
@@ -969,11 +1467,76 @@ EOF
     done
 }
 
-render_nginx_https() { # домен путь порт адрес_переадресации чужие(none|reject|dummy) [токен подписки]. Нет адреса — свой сайт
-    local other="return 302 $4;" page="" rest="return 302 $4;"
-    if [[ -z $4 ]]; then # неизвестный адрес и секретный путь без WebSocket отвечают одинаково: 404
+# Дорога к Xray. Кто пришёл не как клиент VPN, получает ровно тот же ответ, что и на любой неизвестный адрес
+render_nginx_vless() { # способ секрет порт ответ_посторонним
+    case $1 in
+        xhttp) cat <<EOF ;;
+    # Клиент добавляет к пути номер сессии и куска: $2/<сессия>/<номер>. Поэтому путь здесь — начало адреса.
+    # Каждый запрос клиента несёт служебную добавку x_padding, без неё — заглушка. Ошибки Xray тоже наружу не идут
+    location = $2 { $4 }
+    location ^~ $2/ {
+        set \$wired_mark \$http_referer\$args;
+        if (\$wired_mark !~ "x_padding=") { $4 }
+        proxy_pass http://127.0.0.1:$3;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header Connection "";
+        proxy_intercept_errors on;
+        error_page 400 403 404 405 409 413 500 = @wired_other;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 1h;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+    location @wired_other { $4 }
+EOF
+        grpc) cat <<EOF ;;
+    # только два точных адреса службы и только запросы gRPC — остальным заглушка
+    location ~ ^/$2/Tun(Multi)?\$ {
+        if (\$content_type !~ "^application/grpc") { $4 }
+        grpc_pass grpc://127.0.0.1:$3;
+        grpc_set_header Host \$host;
+        grpc_intercept_errors on;
+        error_page 400 403 404 405 415 500 = @wired_other;
+        client_max_body_size 0;
+        client_body_timeout 1h;
+        grpc_connect_timeout 10s;
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
+    }
+    location @wired_other { $4 }
+EOF
+        *) cat <<EOF ;;
+    # только точный путь и только WebSocket — остальным заглушка
+    location = $2 {
+        if (\$http_upgrade !~* "^websocket\$") { $4 }
+        proxy_pass http://127.0.0.1:$3;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+EOF
+    esac
+}
+
+render_nginx_https() { # домен секрет порт адрес_переадресации чужие(none|reject|dummy) [токен подписки] [способ]. Нет адреса — свой сайт
+    local other="return 302 $4;" folder="" rest="return 302 $4;" tr=${7:-ws} tls="listen 443 ssl;"
+    if [[ $tr == grpc ]]; then # Cloudflare говорит с сервером по gRPC только через HTTP/2
+        # В старых nginx HTTP/2 включается сразу для всех сайтов порта 443. Им это не мешает: кто умеет только
+        # HTTP/1.1, тот о нём и договорится
+        if nginx_ge 1.25.1; then tls+=$'\n    http2 on;'; else tls="listen 443 ssl http2;"; fi
+    fi
+    if [[ -z $4 ]]; then # неизвестный адрес и секретный путь, открытый не клиентом VPN, отвечают одинаково: 404
         other="return 404;"
-        page=$'\n'"    root $SITE_ROOT/$1;"$'\n    index index.html;\n'
+        folder=$'\n'"    root $SITE_ROOT/$1;"$'\n    index index.html;\n'
         # shellcheck disable=SC2016 # это переменные nginx
         rest='try_files $uri $uri/ =404;'
     fi
@@ -1003,7 +1566,7 @@ EOF
     cat <<EOF
 
 server {
-    listen 443 ssl;
+    $tls
     server_name $1;
     server_tokens off;
     access_log off;
@@ -1014,21 +1577,9 @@ server {
     ssl_session_cache   shared:wiredvpn:5m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
-$page
-    # только точный путь и только WebSocket — остальным заглушка
-    location = $2 {
-        if (\$http_upgrade !~* "^websocket\$") { $other }
-        proxy_pass http://127.0.0.1:$3;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_buffering off;
-        proxy_connect_timeout 10s;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
-    }
+$folder
 EOF
+    render_nginx_vless "$tr" "$2" "$3" "$other"
     [[ -z ${6:-} ]] || render_nginx_sub "$6"
     cat <<EOF
     location / { $rest }
@@ -1136,21 +1687,41 @@ ws_code() { # домен путь [--resolve ...] → код ответа на W
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==' "https://$d$p" 2>/dev/null || true
 }
 
+xhttp_code() { # домен путь [параметры curl...] → пустой кусок в новую сессию. Добавку x_padding требует Xray
+    local d=$1 p=$2
+    shift 2
+    curl -sk -m 8 -o /dev/null -w '%{http_code}' "$@" -H "Referer: https://$d/?x_padding=$(printf 'X%.0s' {1..200})" \
+        --data-binary '' "https://$d$p/$(</proc/sys/kernel/random/uuid)/0" 2>/dev/null || true
+}
+
+grpc_code() { # домен имя_службы [параметры curl...] → код. На чужое имя gRPC отвечает кодом 200 и статусом 12
+    local d=$1 s=$2
+    shift 2
+    curl -sk --http2 -m 8 -o /dev/null -D - "$@" -H 'Content-Type: application/grpc' -H 'TE: trailers' \
+        --data-binary '' "https://$d/$s/Tun" 2>/dev/null | tr -d '\r' |
+        awk 'NR == 1 { c = $2 } tolower($1) == "grpc-status:" { s = $2 }
+            END { if (c == 200 && s != "" && s != "0") c = "gRPC " s; print (c == "" ? "000" : c) }' || true
+}
+
+vless_code() { "$1_code" "${@:2}"; }                           # способ домен секрет [параметры curl...]
+vless_want() { if [[ $1 == ws ]]; then echo 101; else echo 200; fi; } # код, когда всё в порядке
+
 site_code() { if [[ $1 == page ]]; then echo 200; else echo 302; fi; } # чем отвечает заглушка: page|redirect
 
-check_vless_local() { # домен путь page|redirect
-    local r=(--resolve "$1:443:127.0.0.1") c want
+check_vless_local() { # домен секрет page|redirect способ
+    local r=(--resolve "$1:443:127.0.0.1") c want name ok_code
+    name=$(tr_name "$4") ok_code=$(vless_want "$4")
     want=$(site_code "$3")
     c=$(curl -sk -m 8 -o /dev/null -w '%{http_code}' "${r[@]}" "https://$1/" 2>/dev/null || true)
     [[ $c == "$want" ]] || { bad "Заглушка отвечает «$c», а должна $want$([[ $3 == redirect ]] || echo ". Файлы сайта: $SITE_ROOT/$1")"; return 1; }
-    c=$(ws_code "$1" "$2" "${r[@]}")
-    [[ $c == 101 ]] || { bad "WebSocket отвечает «$c», а должен 101"; return 1; }
-    ok "nginx и Xray отвечают правильно (заглушка $want, WebSocket 101)"
+    c=$(vless_code "$4" "$1" "$2" "${r[@]}")
+    [[ $c == "$ok_code" ]] || { bad "$name отвечает «$c», а должен $ok_code"; return 1; }
+    ok "nginx и Xray отвечают правильно (заглушка $want, $name $ok_code)"
 }
 
-check_vless_public() { # домен путь page|redirect — подсказки, не ошибка
-    local h code c want
-    want=$(site_code "$3")
+check_vless_public() { # домен секрет page|redirect способ — подсказки, не ошибка
+    local h code c want name hint
+    want=$(site_code "$3") name=$(tr_name "$4")
     h=$(curl -s -m 15 -o /dev/null -D - "https://$1/" 2>/dev/null | tr -d '\r' || true)
     code=$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' <<<"$h")
     if [[ -z $code ]]; then warn "https://$1 пока не открывается. Проверьте A-запись в Cloudflare (обновление DNS — до нескольких минут)."; return 0; fi
@@ -1161,9 +1732,15 @@ check_vless_public() { # домен путь page|redirect — подсказк�
         525 | 526) warn "Cloudflare не принял сертификат сервера (ошибка $code). Режим SSL должен быть Full (strict)."; return 0 ;;
         *) warn "Через Cloudflare пришёл ответ $code, а ожидался $want."; return 0 ;;
     esac
-    c=$(ws_code "$1" "$2")
-    if [[ $c == 101 ]]; then ok "Через Cloudflare всё работает (заглушка и WebSocket)"
-    else PUBLIC_OK=0; warn "Сайт через Cloudflare открывается, а WebSocket — нет (код $c). Включите Network → WebSockets в Cloudflare."; fi
+    c=$(vless_code "$4" "$1" "$2")
+    if [[ $c == "$(vless_want "$4")" ]]; then ok "Через Cloudflare всё работает (заглушка и $name)"; return 0; fi
+    PUBLIC_OK=0
+    case $4 in
+        grpc) hint="Включите Network → gRPC в Cloudflare." ;;
+        xhttp) hint="Отключите для домена Bot Fight Mode и режим Under Attack в Cloudflare." ;;
+        *) hint="Включите Network → WebSockets в Cloudflare." ;;
+    esac
+    warn "Сайт через Cloudflare открывается, а $name — нет (код $c). $hint"
 }
 
 # ---------- второй IP ----------
@@ -1629,23 +2206,40 @@ cf_pool() {
 }
 
 clash_vless() { # имя адрес
+    local tr
+    tr=$(transport)
     cat <<EOF
   - name: $1
     type: vless
     server: $2
     port: 443
     uuid: $(st VLESS_UUID)
-    network: ws
+    network: $tr
     tls: true
     udp: true
     servername: $(st DOMAIN)
     client-fingerprint: chrome
     skip-cert-verify: false
+EOF
+    case $tr in
+        xhttp) cat <<EOF ;; # mihomo понимает XHTTP с версии 1.19.22, это Clash Verge Rev 2.5.0
+    alpn: [h2]
+    xhttp-opts:
+      path: $(st XHTTP_PATH)
+      host: $(st DOMAIN)
+      mode: auto
+EOF
+        grpc) cat <<EOF ;;
+    grpc-opts:
+      grpc-service-name: "$(st GRPC_SERVICE)"
+EOF
+        *) cat <<EOF ;;
     ws-opts:
       path: $(st WS_PATH)
       headers:
         Host: $(st DOMAIN)
 EOF
+    esac
 }
 
 list() { local s; printf -v s '%s, ' "$@"; printf '%s' "${s%, }"; } # a b c → a, b, c
@@ -1701,8 +2295,8 @@ EOF
 EOF
     fi
     if (($1)); then
-        main+=(vless-ws)
-        clash_vless vless-ws "$(st DOMAIN)"
+        main+=("vless-$(transport)")
+        clash_vless "${main[-1]}" "$(st DOMAIN)"
     fi
     # Одна группа без вложенных: берётся первый узел, который отвечает у клиента. Не url-test: mieru идёт напрямую,
     # почти всегда быстрее и забрал бы весь трафик, открыв IP сервера. tolerance читает только url-test, здесь она
@@ -1724,10 +2318,14 @@ EOF
 }
 
 vless_link() {
-    local d
-    d=$(st DOMAIN)
-    printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&alpn=http%%2F1.1&type=ws&host=%s&path=%%2F%s#wired-vless\n' \
-        "$(st VLESS_UUID)" "$d" "$d" "$d" "${ST[WS_PATH]#/}"
+    local d s net
+    d=$(st DOMAIN) s=$(tr_secret "$(transport)")
+    case $(transport) in
+        xhttp) net="alpn=h2&type=xhttp&host=$d&path=%2F${s#/}&mode=auto" ;;
+        grpc) net="alpn=h2&type=grpc&host=$d&serviceName=$s" ;;
+        *) net="alpn=http%2F1.1&type=ws&host=$d&path=%2F${s#/}" ;;
+    esac
+    printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&%s#wired-vless\n' "$(st VLESS_UUID)" "$d" "$d" "$net"
 }
 
 mieru_link() {
@@ -1862,14 +2460,14 @@ persist_self() {
 
 # ---------- команды ----------
 cmd_install_vless() {
-    local domain email cert decoy xport uuid path through="" exit_mode strangers=none was
+    local domain email cert decoy tr xport uuid secret through="" exit_mode strangers=none was was_tr=""
     preflight
     say ""
-    title "VLESS + WebSocket + TLS через Cloudflare"
+    title "VLESS через Cloudflare"
     say "До установки в Cloudflare должно быть:"
     note "A-запись поддомена → IP этого сервера, облако оранжевое (Proxied)"
     note "SSL/TLS → режим Full (strict)"
-    note "Network → WebSockets включены"
+    note "Network → WebSockets включены. Если выберете gRPC, то и gRPC"
     say ""
     say "Enter — согласиться со значением в [скобках]. В вопросах с вариантами введите цифру."
     say ""
@@ -1889,7 +2487,10 @@ cmd_install_vless() {
     fi
     choose_site
     decoy=$O_DECOY
-    ask O_XRAY_PORT "Внутренний порт Xray" "$(st XRAY_PORT 10000)" is_port
+    [[ $(st VLESS) != 1 ]] || was_tr=$(transport)
+    choose_transport
+    tr=$O_TRANSPORT
+    ask O_XRAY_PORT "Внутренний порт Xray" "$(tr_port_default "$tr")" is_port
     xport=$O_XRAY_PORT
     choose O_EXIT "Куда выходить в интернет?" "$(st VLESS_EXIT direct)" is_exit_vless \
         "direct|Обычный выход — IP этого сервера" \
@@ -1898,12 +2499,13 @@ cmd_install_vless() {
     [[ $exit_mode != ip2 ]] || ask_dual_ip
     local own
     own=$(port_owner t "$xport")
-    if [[ -n $own ]] && ! { [[ $own == xray* && $xport == "$(st XRAY_PORT)" ]] && systemctl is-active -q wired-xray; }; then
+    if [[ -n $own ]] && ! { [[ $own == xray* && $xport == "$(tr_port "$(transport)")" ]] && systemctl is-active -q wired-xray; }; then
         die "порт $xport занят программой «$own». Укажите другой: --xray-port"
     fi
 
     say ""
     fact "Домен" "$domain"
+    fact "Способ" "$(tr_name "$tr")"
     fact "Выход" "$exit_mode"
     fact "Заглушка" "$([[ $O_SITE == page ]] && echo "простой сайт" || echo "переадресация на $decoy")"
     say ""
@@ -1912,9 +2514,12 @@ cmd_install_vless() {
     ensure_dirs
     tx_begin vless
     apt_install ca-certificates curl openssl unzip nginx certbot iproute2
+    [[ $tr != grpc ]] || grpc_fits || grpc_refuse
     uuid=$(st VLESS_UUID)
-    path=$(st WS_PATH)
-    if [[ -z $uuid || $O_ROTATE == 1 ]]; then uuid=$(</proc/sys/kernel/random/uuid); path=/$(openssl rand -hex 10); fi
+    # Новые ключи — значит, новые секреты у всех способов: у невыбранных появятся, когда их выберут
+    if [[ -z $uuid || $O_ROTATE == 1 ]]; then uuid=$(</proc/sys/kernel/random/uuid); unset 'ST[WS_PATH]' 'ST[XHTTP_PATH]' 'ST[GRPC_SERVICE]'; fi
+    secret=$(tr_secret "$tr")
+    secret=${secret:-$(tr_new "$tr")}
 
     if [[ $exit_mode == ip2 ]]; then
         setup_dual_ip "$O_ENTRY_IP" "$O_EXIT_IP" "$O_EXIT_GW"
@@ -1927,7 +2532,7 @@ cmd_install_vless() {
     fw_allow 80/tcp 443/tcp
     tx_undo resync_nginx
     setup_cert "$domain" "$email" "$cert"
-    setup_xray "$xport" "$uuid" "$path" "$through"
+    setup_xray "$xport" "$uuid" "$secret" "$through" "$tr" "$domain"
 
     step "Настраиваю nginx"
     # Блок «чужое имя» добавляем, только если на 443 нет других сайтов — иначе сломаем их
@@ -1939,14 +2544,14 @@ cmd_install_vless() {
         fi
     fi
     [[ $O_SITE != page ]] || site_create "$domain"
-    { render_nginx_http "$domain"; render_nginx_https "$domain" "$path" "$xport" "$decoy" "$strangers" "$(st SUB_TOKEN)"; } >"$ETC/nginx.tmp"
+    { render_nginx_http "$domain"; render_nginx_https "$domain" "$secret" "$xport" "$decoy" "$strangers" "$(st SUB_TOKEN)" "$tr"; } >"$ETC/nginx.tmp"
     apply_nginx <"$ETC/nginx.tmp"
     rm -f "$ETC/nginx.tmp"
-    check_vless_local "$domain" "$path" "$O_SITE" || die "проверка на сервере не прошла"
+    check_vless_local "$domain" "$secret" "$O_SITE" "$tr" || die "проверка на сервере не прошла"
 
     [[ $was == "$domain" ]] || unset 'ST[CF_IPS]' # адреса были от другого домена
     ST[VLESS]=1 ST[DOMAIN]=$domain ST[LE_EMAIL]=$email ST[CERT_METHOD]=$cert ST[SITE]=$O_SITE
-    ST[XRAY_PORT]=$xport ST[VLESS_UUID]=$uuid ST[WS_PATH]=$path ST[VLESS_EXIT]=$exit_mode
+    ST[TRANSPORT]=$tr ST[$(tr_port_key "$tr")]=$xport ST[$(tr_key "$tr")]=$secret ST[VLESS_UUID]=$uuid ST[VLESS_EXIT]=$exit_mode
     if [[ $O_SITE == redirect ]]; then ST[DECOY]=$decoy
     # Прежние сайты не забываем: удалять их надо вместе с VLESS
     elif [[ " $(st SITES) " != *" $domain "* ]]; then ST[SITES]="$(st SITES)${ST[SITES]:+ }$domain"; fi
@@ -1954,7 +2559,7 @@ cmd_install_vless() {
     state_save
     persist_self
     tx_commit
-    check_vless_public "$domain" "$path" "$O_SITE"
+    check_vless_public "$domain" "$secret" "$O_SITE" "$tr"
     # Пока домен не открывается снаружи, радоваться рано: пусть на экране останется подсказка
     ((!PUBLIC_OK)) || celebrate
     fw_note "443/tcp и 80/tcp"
@@ -1965,6 +2570,12 @@ cmd_install_vless() {
         note "Сертификат $was оставлен (удалить: certbot delete --cert-name $was)"
         [[ " $(st SITES) " != *" $was "* ]] || note "Файлы сайта $was оставлены, удалятся вместе с VLESS"
     fi
+    if [[ -n $was_tr && $was_tr != "$tr" ]]; then
+        warn "Способ передачи сменился: $(tr_name "$was_tr") → $(tr_name "$tr"). Прежняя ссылка vless:// не работает, добавьте в клиенты новую"
+        [[ -z $(st SUB_TOKEN) ]] || note "Адрес подписки прежний. Нажмите в Clash «обновить профиль», иначе он обновится сам в течение 12 часов"
+        ((O_ROTATE)) || note "Ключи прежние: вернёте $(tr_name "$was_tr") — заработает и прежняя ссылка"
+    fi
+    [[ $tr != xhttp ]] || note "XHTTP понимают Clash Verge Rev от 2.5.0, v2rayN и другие клиенты на свежем Xray. Старый клиент обновите"
     [[ $O_SITE != page ]] || note "Файлы сайта можно заменить своими: $SITE_ROOT/$domain"
     note "VPN не подключается, хотя здесь всё работает? Проверьте адреса Cloudflare из своей сети: cf-probe, см. README"
     if [[ -z $(st SUB_TOKEN) ]]; then note "Чтобы профиль в Clash обновлялся сам: wired-vpn subscription"
@@ -1973,7 +2584,8 @@ cmd_install_vless() {
 }
 
 cmd_subscription() { # создать или обновить подписку, --rotate — новый адрес
-    local token old strangers=none backup
+    local token old strangers=none backup tr
+    tr=$(transport)
     [[ $(st VLESS) == 1 ]] || die "подписка работает через домен VLESS. Сначала установите его: wired-vpn install-vless"
     nginx -t >>"$LOG" 2>&1 || die "в настройках nginx ошибка. Сначала исправьте: nginx -t"
     old=$(st SUB_TOKEN)
@@ -1988,7 +2600,7 @@ cmd_subscription() { # создать или обновить подписку, 
     case $(cat "$NGX" 2>/dev/null) in *ssl_reject_handshake*) strangers=reject ;; *"$ETC/dummy.crt"*) strangers=dummy ;; esac
     tx_undo resync_nginx
     { render_nginx_http "$(st DOMAIN)"
-      render_nginx_https "$(st DOMAIN)" "$(st WS_PATH)" "$(st XRAY_PORT)" "$(site_url)" "$strangers" "$token"; } >"$ETC/nginx.tmp"
+      render_nginx_https "$(st DOMAIN)" "$(tr_secret "$tr")" "$(tr_port "$tr")" "$(site_url)" "$strangers" "$token" "$tr"; } >"$ETC/nginx.tmp"
     apply_nginx <"$ETC/nginx.tmp"
     rm -f "$ETC/nginx.tmp"
     check_sub_local || die "проверка подписки на сервере не прошла"
@@ -2159,20 +2771,20 @@ cmd_show() {
 }
 
 cmd_status() {
-    local d days fails=0 t port
+    local d days fails=0 t port tr
     say ""
     title "Состояние WIRED VPN $WV_VERSION"
     if [[ $(st VLESS) == 1 ]]; then
-        d=$(st DOMAIN)
-        note "VLESS ($d)"
+        d=$(st DOMAIN) tr=$(transport)
+        note "VLESS ($d, способ: $(tr_name "$tr"))"
         if systemctl is-active -q wired-xray; then ok "Xray работает"; else bad "Xray не работает: journalctl -u wired-xray -n 50"; fails=1; fi
         if systemctl is-active -q nginx; then ok "nginx работает"; else bad "nginx не работает: journalctl -u nginx -n 50"; fails=1; fi
         if [[ -f /etc/letsencrypt/live/$d/fullchain.pem ]]; then
             days=$((($(date -d "$(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$d/fullchain.pem" | cut -d= -f2)" +%s) - $(date +%s)) / 86400))
             if ((days > 14)); then ok "Сертификат: ещё $days дн."; else bad "Сертификат: осталось $days дн. Проверьте: certbot renew --dry-run"; fails=1; fi
         else bad "Нет сертификата"; fails=1; fi
-        check_vless_local "$d" "$(st WS_PATH)" "$(site_mode)" || fails=1
-        check_vless_public "$d" "$(st WS_PATH)" "$(site_mode)"
+        check_vless_local "$d" "$(tr_secret "$tr")" "$(site_mode)" "$tr" || fails=1
+        check_vless_public "$d" "$(tr_secret "$tr")" "$(site_mode)" "$tr"
         if [[ -n $(st SUB_TOKEN) ]]; then check_sub_local || fails=1; fi
         check_meta wired-xray
     fi
@@ -2228,7 +2840,8 @@ remove_vless() {
     if nginx -t >>"$LOG" 2>&1; then run systemctl reload-or-restart nginx; else warn "В чужих настройках nginx ошибка, не перезапускаю: nginx -t"; fi
     for s in $(st SITES); do site_remove "$s"; done
     fw_revoke 80/tcp 443/tcp
-    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[SITE]' 'ST[SITES]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]'
+    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[SITE]' 'ST[SITES]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]' \
+        'ST[TRANSPORT]' 'ST[XHTTP_PATH]' 'ST[XHTTP_PORT]' 'ST[GRPC_SERVICE]' 'ST[GRPC_PORT]'
     ok "VLESS удалён. Пакеты nginx и certbot оставлены: ими могут пользоваться другие сайты."
 }
 
@@ -2352,7 +2965,7 @@ cmd_menu() {
 cmd_help() {
     cat <<'EOF'
 wired-vpn                        меню
-wired-vpn install-vless [...]    VLESS + WebSocket + TLS через Cloudflare
+wired-vpn install-vless [...]    VLESS через Cloudflare: WebSocket, XHTTP или gRPC
 wired-vpn install-mieru [...]    mieru (mita), три варианта:
     --exit direct                  обычная установка, сайты видят IP сервера
     --exit warp                    с WARP, сайты видят адрес Cloudflare
@@ -2372,6 +2985,10 @@ wired-vpn uninstall [vless|mieru|all] [--purge]
 VLESS:
   --exit direct|ip2
   --domain ДОМЕН  --email ПОЧТА  --cert http|dns  --xray-port 10000
+  --transport ws        WebSocket, понимают все клиенты (так по умолчанию)
+  --transport xhttp     XHTTP, нужен свежий клиент: Clash Verge Rev от 2.5.0 или v2rayN
+  --transport grpc      gRPC, сначала включите его в Cloudflare: Network → gRPC. Не для Ubuntu 22.04
+                        При смене способа ключи не меняются. Без параметра остаётся прежний способ
   --site page           посторонние видят простой сайт, установщик создаст его сам (так по умолчанию)
   --site redirect  --decoy URL      посторонние попадают на другой сайт
   Токен Cloudflare для --cert dns: переменная окружения WIRED_CF_TOKEN
@@ -2394,11 +3011,11 @@ parse_flags() {
             --replace-mita) O_REPLACE_MITA=1 ;;
             --accept-warp-tos) O_WARP_TOS=1 ;;
             --accept-net-change) O_NET_OK=1 ;;
-            --domain | --email | --cert | --site | --decoy | --xray-port | --exit | --port | --server-ip | --entry-ip | --exit-ip | --exit-gw)
+            --domain | --email | --cert | --transport | --site | --decoy | --xray-port | --exit | --port | --server-ip | --entry-ip | --exit-ip | --exit-gw)
                 (($# >= 2)) || die "у параметра $1 нет значения"
                 case $1 in
                     --domain) O_DOMAIN=$2 ;; --email) O_EMAIL=$2 ;; --cert) O_CERT=$2 ;; --site) O_SITE=$2 ;; --decoy) O_DECOY=$2 ;;
-                    --xray-port) O_XRAY_PORT=$2 ;; --exit) O_EXIT=$2 ;; --port) O_PORT=$2 ;; --server-ip) O_SERVER_IP=$2 ;;
+                    --transport) O_TRANSPORT=$2 ;; --xray-port) O_XRAY_PORT=$2 ;; --exit) O_EXIT=$2 ;; --port) O_PORT=$2 ;; --server-ip) O_SERVER_IP=$2 ;;
                     --entry-ip) O_ENTRY_IP=$2 ;; --exit-ip) O_EXIT_IP=$2 ;; --exit-gw) O_EXIT_GW=$2 ;;
                 esac
                 shift

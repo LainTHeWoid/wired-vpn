@@ -1,8 +1,10 @@
 #!/bin/sh
-# WIRED VPN 0.2.3 — какие адреса Cloudflare открываются из вашей сети (Linux, macOS; для Windows — cf-probe.ps1)
+# WIRED VPN 0.2.4 — какие адреса Cloudflare открываются из вашей сети (Linux, macOS; для Windows — cf-probe.ps1)
 #
 #   sh cf-probe.sh --domain notes.example.com --path /секретный-путь
 #   sh cf-probe.sh --write-clash clash.yaml       домен и путь возьмёт из профиля
+#
+# Для XHTTP и gRPC путь не нужен: проверяется, открывается ли через этот адрес сайт домена.
 #
 # Запускайте на своём компьютере с выключенным VPN. Сервер эту проверку не заменит: он в другой сети,
 # а провайдеры закрывают разные адреса. Ничего, кроме файла из --write-clash, скрипт не меняет.
@@ -24,7 +26,8 @@ usage() {
 Проверяет из вашей сети, через какие адреса Cloudflare открывается VPN. Запускайте с выключенным VPN.
 
   --domain ДОМЕН        домен VLESS
-  --path /ПУТЬ          секретный путь WebSocket: в ссылке vless:// это path (%2F — это /)
+  --path /ПУТЬ          секретный путь WebSocket: в ссылке vless:// это path (%2F — это /).
+                        Для XHTTP и gRPC не нужен: без него проверяется, открывается ли сайт домена
   --write-clash ФАЙЛ    оставить в профиле Clash только рабочие адреса, прежний файл сохранить как ФАЙЛ.bak.
                         --domain и --path тогда не нужны, они есть в профиле
   --force               менять профиль, даже если похоже, что VPN включён
@@ -109,12 +112,14 @@ candidates() {
 }
 
 # ---------- проверка ----------
-probe() { # адрес → «адрес код секунды». 101 — открылись и TLS с нашим доменом, и WebSocket
+probe() { # адрес → «адрес код секунды». 101 — открылись и TLS с нашим доменом, и WebSocket. Путь «/» — просто сайт
+    ip=$1
+    set --
+    [ "$path" = / ] || set -- -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+        -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ=='
     # После 101 соединение остаётся открытым, и curl ждёт до конца срока. Поэтому время — до первого байта ответа
-    net_curl -o /dev/null -m "$TIMEOUT" --http1.1 --resolve "$domain:443:$1" \
-        -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
-        -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==' \
-        -w "$1 %{http_code} %{time_starttransfer}\n" "https://$domain$path"
+    net_curl -o /dev/null -m "$TIMEOUT" --http1.1 --resolve "$domain:443:$ip" "$@" \
+        -w "$ip %{http_code} %{time_starttransfer}\n" "https://$domain$path"
 }
 
 probe_all() { # адреса из файла $1
@@ -142,7 +147,7 @@ tunnel() { # чем занят путь к Cloudflare, если это VPN. Ин
 }
 
 # ---------- профиль Clash ----------
-in_profile() { # servername|path — значение у первого узла vless-cf-*
+in_profile() { # servername|network|path — значение у первого узла vless-cf-*
     awk -v key="$1:" '
         { sub(/\r$/, "") }
         /^ *- name:/ { if (on) exit; on = /^ *- name: *["'\'']?vless-cf-[0-9]+["'\'']? *$/; next }
@@ -202,14 +207,17 @@ main() {
     if [ -n "$profile" ]; then
         if [ ! -f "$profile" ] || [ ! -r "$profile" ]; then die "нет файла $profile"; fi
         d=$(in_profile servername) p=$(in_profile path)
+        case $(in_profile network) in xhttp | grpc) p=/ ;; esac
         if [ -z "$d" ] || [ -z "$p" ]; then die "в $profile нет узлов vless-cf-1, vless-cf-2… Возьмите свежий clash.yaml с сервера"; fi
         domain=${domain:-$d} path=${path:-$p}
     fi
-    if [ -z "$domain" ] || [ -z "$path" ]; then die "нужны --domain и --path (или --write-clash). Справка: --help"; fi
+    [ -n "$domain" ] || die "нужен --domain или --write-clash. Справка: --help"
     domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
     path=/${path#/}
     printf '%s\n' "$domain" | grep -qE '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z0-9]$' || die "это не домен: $domain"
-    printf '%s\n' "$path" | grep -qE '^/[A-Za-z0-9/._~%-]+$' || die "неправильный путь: $path"
+    printf '%s\n' "$path" | grep -qE '^/[A-Za-z0-9/._~%-]*$' || die "неправильный путь: $path"
+    # Какой код значит «работает». Сайт домена — это страница или переадресация
+    if [ "$path" = / ]; then good='200|302' want=200 check="сайт домена, не сам VPN"; else good=101 want=101 check="WebSocket"; fi
     if [ -n "$profile" ] && { [ "$d" != "$domain" ] || [ "$p" != "$path" ]; }; then
         die "в $profile другой домен или путь. Уберите --domain и --path, они есть в профиле"
     fi
@@ -227,14 +235,14 @@ main() {
     note "Собираю адреса для $domain"
     candidates >"$tmp/list"
     : >"$tmp/results"
-    note "Проверяю адреса ($(($(wc -l <"$tmp/list")))), это около 10 секунд"
+    note "Проверяю адреса ($(($(wc -l <"$tmp/list")))), это около 10 секунд. Что проверяется: $check"
     probe_all "$tmp/list"
-    awk '$2 == 101 { printf "%s %d\n", $1, $3 * 1000 }' "$tmp/results" | sort -k2,2n >"$tmp/alive"
+    awk -v good="^($good)\$" '$2 ~ good { printf "%s %d\n", $1, $3 * 1000 }' "$tmp/results" | sort -k2,2n >"$tmp/alive"
 
     if [ ! -s "$tmp/alive" ]; then
-        # Ответ есть, но не 101 — дело не в провайдере
-        code=$(awk '$2 != 101 && $2 != 0 { print $2 }' "$tmp/results" | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }')
-        if [ -n "$code" ]; then note "Cloudflare отвечает, но кодом $code вместо 101. Проверьте --path, а на сервере: wired-vpn status"
+        # Ответ есть, но не тот — дело не в провайдере
+        code=$(awk '$2 != 0 { print $2 }' "$tmp/results" | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }')
+        if [ -n "$code" ]; then note "Cloudflare отвечает, но кодом $code вместо $want. Проверьте --domain и --path, а на сервере: wired-vpn status"
         else note "Ни один адрес не ответил. Запустите ещё раз: часть адресов каждый раз случайная. Если не поможет, нужен mieru"; fi
         [ -z "$profile" ] || note "Профиль не изменён"
         exit 1

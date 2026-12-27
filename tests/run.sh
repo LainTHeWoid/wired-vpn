@@ -4,6 +4,7 @@
 # shellcheck disable=SC2016  # код в одинарных кавычках раскроет srv, а не этот файл
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+PATH=$PATH:/usr/sbin # здесь nginx, а у обычного пользователя этой папки в PATH может не быть
 
 SCRIPTS=(install.sh server.sh uninstall.sh client/cf-probe.sh)
 PS1=client/cf-probe.ps1
@@ -50,7 +51,7 @@ readme_flags() {
     local f bad=0
     while IFS= read -r f; do
         grep -qE -- "^ +(--[a-z-]+ \| )*$f( |\))" server.sh || { echo "server.sh не знает $f"; bad=1; }
-    done < <(grep -oE -- '--(yes|purge|rotate|exit|domain|cert|email|port|server|entry|accept|replace|site|decoy)[a-z0-9-]*' README.md | sort -u)
+    done < <(grep -oE -- '--(yes|purge|rotate|exit|domain|cert|email|port|server|entry|accept|replace|site|decoy|transport)[a-z0-9-]*' README.md | sort -u)
     return $bad
 }
 t "все параметры из README есть в server.sh" readme_flags
@@ -135,6 +136,93 @@ t "nginx: точный путь и заглушка" grep -q 'location = /p {' <
 t "nginx: заголовки Upgrade и Connection" grep -q 'Connection "upgrade"' <<<"$(nginx_https none)"
 t "nginx: чужой default_server не трогаем" not grep -q default_server <<<"$(nginx_https none)"
 
+echo "Способ передачи: WebSocket, XHTTP, gRPC"
+UUID=11111111-2222-4333-8444-555555555555 XPATH=/xhttp-0a1b2c3d GRPC=9f8e7d6c5b4a
+way() { srv eval "ST[TRANSPORT]=$1 ST[XHTTP_PATH]=$XPATH ST[GRPC_SERVICE]=$GRPC; $2"; } # способ код
+LINK="vless://$UUID@vpn.example.com:443?encryption=none&security=tls&sni=vpn.example.com&fp=chrome"
+t "ссылка XHTTP" same "$(way xhttp vless_link)" "$LINK&alpn=h2&type=xhttp&host=vpn.example.com&path=%2Fxhttp-0a1b2c3d&mode=auto#wired-vless"
+t "ссылка gRPC: имя службы, без пути" same "$(way grpc vless_link)" "$LINK&alpn=h2&type=grpc&host=vpn.example.com&serviceName=$GRPC#wired-vless"
+pick() { srv eval "exec 3<<<$'$1'; nginx_version() { echo ${3:-1.24.0}; }; ST[TRANSPORT]=$2; choose_transport 2>/dev/null; echo \$O_TRANSPORT"; } # ответ, что стоит сейчас, версия nginx → выбор
+t "меню: Enter — WebSocket, 2 — XHTTP, 3 — gRPC, потом Enter ничего не меняет" same "$(pick '' '') $(pick 2 '') $(pick 3 '') $(pick '' grpc)" "ws xhttp grpc grpc"
+t "--transport с другим словом: ошибка" refuse_srv "неправильное значение" 'exec 3</dev/null; YES=1 O_TRANSPORT=tcp; choose_transport'
+t "старый nginx: gRPC в меню нет, цифра 3 не подходит" same "$(pick '3\n2' '' 1.18.0)" xhttp
+t "старый nginx: --transport grpc — отказ до изменений" refuse_srv "нужен nginx от 1.20, а в этой системе 1.18.0" 'exec 3</dev/null; nginx_version() { echo 1.18.0; }; YES=1 O_TRANSPORT=grpc; choose_transport'
+t "версия nginx ещё неизвестна: gRPC не запрещаем" srv eval 'nginx_version() { :; }; grpc_fits'
+if command -v python3 >/dev/null; then
+    for w in ws xhttp grpc; do srv render_xray 10005 $UUID /p "" $w vpn.example.com >"$T/x-$w"; done
+    stream() { json "$T/x-$1" 'd["inbounds"][0]["streamSettings"]=='"$2"; }
+    t "Xray: WebSocket" stream ws '{"network":"ws","security":"none","wsSettings":{"path":"/p"}}'
+    t "Xray: XHTTP — путь, домен, режим auto" stream xhttp '{"network":"xhttp","security":"none","xhttpSettings":{"host":"vpn.example.com","path":"/p","mode":"auto"}}'
+    t "Xray: gRPC — имя службы" stream grpc '{"network":"grpc","security":"none","grpcSettings":{"serviceName":"/p"}}'
+    rest_same() { # порт, ключ, выходы и запреты у всех способов одни и те же
+        local w
+        for w in ws xhttp grpc; do
+            json "$T/x-$w" 'len(d["inbounds"])==1 and d["inbounds"][0]["listen"]=="127.0.0.1" and d["inbounds"][0]["port"]==10005 and d["inbounds"][0]["settings"]=={"clients":[{"id":"'$UUID'"}],"decryption":"none"} and [o["protocol"] for o in d["outbounds"]]==["freedom","blackhole"]' || return 1
+            same "$(sed -n '/"outbounds"/,$p' "$T/x-$w")" "$(sed -n '/"outbounds"/,$p' "$T/x-ws")" || return 1
+        done
+    }
+    t "Xray: только 127.0.0.1, тот же ключ, те же выходы и запреты" rest_same
+fi
+route() { srv eval "nginx_ge() { $2; }; render_nginx_https vpn.example.com $3 10005 '' reject '' $1"; } # способ новый_ли_nginx секрет
+t "nginx: без способа — WebSocket, как раньше" same "$(srv render_nginx_https vpn.example.com /p 10000 "" none)" "$(srv render_nginx_https vpn.example.com /p 10000 "" none "" ws)"
+t "nginx: XHTTP — адреса начинаются с пути, WebSocket не нужен" same "$(route xhttp true $XPATH | grep -cE "location (= $XPATH|\^~ $XPATH/) \{|proxy_pass http://127.0.0.1:10005;|proxy_http_version 1.1;|http_upgrade|http2")" 4
+t "nginx: gRPC — два точных адреса и только grpc_pass" same "$(route grpc true $GRPC | grep -E 'location ~|_pass' | tr -s ' ')" " location ~ ^/$GRPC/Tun(Multi)?\$ {"$'\n'" grpc_pass grpc://127.0.0.1:10005;"
+t "nginx: HTTP/2 включён только у нашего домена, новый nginx" same "$(route grpc true $GRPC | grep -E 'http2|listen' | tr -s ' ' | paste -sd ' ')" " listen 443 ssl default_server;  listen 443 ssl;  http2 on;"
+t "nginx: HTTP/2 по-старому, до 1.25.1" same "$(route grpc false $GRPC | grep -E 'http2|listen' | tr -s ' ' | paste -sd ' ')" " listen 443 ssl default_server;  listen 443 ssl http2;"
+# Настоящая команда install-vless. Система подменена, файлы — в папке теста
+sed "s|^readonly ETC=.*|readonly ETC=$T/etc|" server.sh >"$T/server.sh"
+mkdir -p "$T/etc/client"
+# shellcheck disable=SC1090,SC1091,SC2317,SC2329
+install_vless() (
+    source "$T/server.sh"
+    trap - ERR
+    exec 3</dev/null
+    for f in log preflight preflight_nginx ensure_dirs tx_begin tx_save tx_undo tx_commit apt_install fw_allow setup_cert site_create sub_sync \
+        nginx_others cf_refresh persist_self check_vless_public celebrate fw_note show_after_install; do eval "$f() { :; }"; done
+    cert_ok() { :; }
+    nginx_version() { echo "${NGINX_IS:-1.24.0}"; }
+    port_owner() { [[ " $BUSY " != *" $2 "* ]] || echo python3; }
+    setup_xray() { render_xray "$@" >"$ETC/xray.json"; }
+    apply_nginx() { cat >"$ETC/nginx.conf"; }
+    check_vless_local() { echo "$@" >"$ETC/checked"; }
+    parse_flags --yes "$@"
+    state_load
+    cmd_install_vless
+) 2>"$T/etc/screen"
+now() { local k; for k in "$@"; do sed -n "s/^$k=//p" "$T/etc/state.env"; done | paste -sd ' '; } # значения из state.env
+BUSY=""
+install_vless --domain vpn.example.com; KEY=$(now VLESS_UUID) WS=$(now WS_PATH) WSLINK=$(cat "$T/etc/client/vless.txt")
+echo "SUB_TOKEN=token" >>"$T/etc/state.env"
+t "первая установка: WebSocket, порт 10000" same "$(now TRANSPORT XRAY_PORT) $([[ $WS =~ ^/[0-9a-f]{20}$ ]] && echo путь)" "ws 10000 путь"
+all_agree() { # способ порт секрет: Xray, nginx, проверка, ссылка и профиль говорят об одном и том же
+    json "$T/etc/xray.json" 'd["inbounds"][0]["port"]=='"$2"' and d["inbounds"][0]["streamSettings"]["network"]=="'"$1"'" and "'"$3"'" in str(d["inbounds"][0]["streamSettings"]) and d["inbounds"][0]["settings"]["clients"][0]["id"]=="'"$KEY"'"' || return 1
+    if ! grep -qE "_pass (http|grpc)://127.0.0.1:$2;" "$T/etc/nginx.conf" || ! grep -qF -- "$3" "$T/etc/nginx.conf"; then cat "$T/etc/nginx.conf"; return 1; fi
+    same "$(cat "$T/etc/checked")" "vpn.example.com $3 page $1" || return 1
+    if ! grep -qE "$KEY@.*&type=$1&.*[=F]${3#/}[&#]" "$T/etc/client/vless.txt"; then cat "$T/etc/client/vless.txt"; return 1; fi
+    same "$(grep -E '^    (network|uuid):' "$T/etc/client/clash.yaml" | sort -u | tr -s ' ')" " network: $1"$'\n'" uuid: $KEY" || return 1
+    grep -qF -- ": $3" <(tr -d '"' <"$T/etc/client/clash.yaml")
+}
+command -v python3 >/dev/null || all_agree() { :; }
+t "WebSocket: всё настроено одинаково" all_agree ws 10000 "$WS"
+install_vless --transport grpc; G=$(now GRPC_SERVICE)
+t "перешли на gRPC: свой порт и имя службы, ключ, путь и подписка прежние" same "$(now TRANSPORT GRPC_PORT VLESS_UUID XRAY_PORT WS_PATH SUB_TOKEN) $([[ $G =~ ^[0-9a-f]{20}$ ]] && echo имя)" "grpc 10002 $KEY 10000 $WS token имя"
+t "gRPC: всё настроено одинаково" all_agree grpc 10002 "$G"
+t "после перехода видно, что ссылка новая, а ключи прежние" same "$(grep -cE 'WebSocket → gRPC\. Прежняя ссылка|Ключи прежние|Адрес подписки прежний' "$T/etc/screen")" 3
+install_vless
+t "без --transport остаётся gRPC, ничего не меняется" same "$(now TRANSPORT GRPC_PORT GRPC_SERVICE VLESS_UUID)" "grpc 10002 $G $KEY"
+BUSY="10001 10003" install_vless --transport xhttp; X=$(now XHTTP_PATH)
+t "перешли на XHTTP, 10001 занят, 10002 у gRPC, 10003 занят: порт 10004" same "$(now TRANSPORT XHTTP_PORT VLESS_UUID SUB_TOKEN) $([[ $X =~ ^/xhttp-[0-9a-f]{20}$ ]] && echo путь)" "xhttp 10004 $KEY token путь"
+t "XHTTP: всё настроено одинаково" all_agree xhttp 10004 "$X"
+install_vless --transport ws
+(NGINX_IS=1.18.0 install_vless --transport grpc)
+t "старый nginx: отказ, WebSocket остаётся как был" same "$(grep -c 'нужен nginx от 1.20' "$T/etc/screen") $(now TRANSPORT) $(cat "$T/etc/client/vless.txt")" "1 ws $WSLINK"
+t "вернулись на WebSocket: ссылка та же, что в начале" same "$(cat "$T/etc/client/vless.txt") $(now GRPC_SERVICE XHTTP_PATH)" "$WSLINK $G $X"
+install_vless --transport grpc --rotate
+t "--rotate: новый ключ, прежних секретов нет ни у одного способа" not grep -qE "$KEY|$WS|$G|$X" "$T/etc/state.env" "$T/etc/client/vless.txt" "$T/etc/client/clash.yaml" "$T/etc/xray.json" "$T/etc/nginx.conf"
+printf 'VLESS=1\nDOMAIN=vpn.example.com\nVLESS_UUID=%s\nWS_PATH=/old\nXRAY_PORT=10000\nSUB_TOKEN=token\n' $UUID >"$T/etc/state.env"
+install_vless
+t "обновление с 0.2.3: WebSocket, ключ, путь и порт прежние" same "$(now TRANSPORT VLESS_UUID WS_PATH XRAY_PORT SUB_TOKEN)" "ws $UUID /old 10000 token"
+
 echo "Сайт-заглушка"
 srv render_nginx_https vpn.example.com /p 10000 "" none >"$T/n-page"
 line() { grep -qxF -- "$2" "$T/$1" || { echo "нет строки: $2"; cat "$T/$1"; return 1; }; } # файл строка
@@ -144,33 +232,205 @@ t "nginx: секретный путь без WebSocket — тоже 404" line n-
 t "nginx: WebSocket по точному пути идёт в Xray" same "$(sed -n '/location = \/p {/,/^    }/p' "$T/n-page" | grep -cE 'proxy_pass http://127.0.0.1:10000;|Upgrade \$http_upgrade;')" 2
 t "nginx: свой сайт никуда не переадресует" not grep -q 'return 302' "$T/n-page"
 t "nginx: в режиме переадресации папки сайта нет" not grep -qE 'root |try_files|404' <<<"$(nginx_https none)"
-page_ok() { # каждый вид страницы: домен в заголовке, все файлы свои, запретных слов нет
-    local kind i d=blog.example.com
-    for kind in personal notes projects; do
-        for i in 1 2 3 4 5; do
-            site_html $d $kind >"$T/page"
-            grep -q "^<title>[A-Z][a-z]* — $d</title>\$" "$T/page" || { echo "$kind: нет домена в заголовке"; return 1; }
-            [[ $(grep -oE '(href|src|action)="[^"]*"' "$T/page" | sort | paste -sd ' ') == 'href="/favicon.svg" href="/style.css"' ]] || { echo "$kind: чужие ссылки"; return 1; }
-            [[ $(grep -c '^<h2>..*</h2>$' "$T/page") == 4 && $(sort "$T/page" | grep '^<h2>' | uniq -d) == "" ]] || { echo "$kind: разделов не четыре"; return 1; }
-            [[ $(grep -oE '<(article|h1|h2|p|main|header|footer|time|body|html|head|title)[ >]' "$T/page" | wc -l) == $(grep -oE '</[a-z0-9]+>' "$T/page" | wc -l) ]] || { echo "$kind: незакрытый тег"; return 1; }
-        done
-    done
+page_check() { # папка домен вид — весь сайт целиком: страницы, ссылки, метки для соцсетей, карта сайта
+    python3 - "$@" <<'EOF'
+import os, re, sys, xml.dom.minidom
+from html.parser import HTMLParser
+root, domain, kind = sys.argv[1:]
+base = "https://" + domain
+bad = lambda why: sys.exit(kind + ": " + why)
+read = lambda f: open(os.path.join(root, f), encoding="utf-8").read()
+files = sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
+pages = [f for f in files if f.endswith(".html")]
+if not 6 <= len(pages) <= 8: bad("страниц %d" % len(pages))
+if sorted(set(files) - set(pages)) != ["favicon.svg", "robots.txt", "sitemap.xml", "style.css"]: bad("файлы: %s" % files)
+def target(url): # адрес → файл, как его найдёт nginx
+    f = url.lstrip("/")
+    return f + "index.html" if f == "" or f.endswith("/") else f
+class Page(HTMLParser):
+    def __init__(self, text):
+        super().__init__()
+        self.open, self.meta, self.links, self.count, self.text, self.title = [], {}, [], {}, "", ""
+        self.feed(text)
+        if self.open: bad("не закрыто: %s" % self.open)
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        self.count[tag] = self.count.get(tag, 0) + 1
+        if tag in ("script", "form", "input", "button", "iframe", "img", "object", "embed"): bad("лишний тег " + tag)
+        if tag == "meta" and "content" in a: self.meta[a.get("name") or a.get("property")] = a["content"]
+        for k in a:
+            if k in ("src", "action", "style") or k.startswith("on"): bad("лишнее свойство " + k)
+        if "href" in a:
+            if a.get("rel") == "canonical": self.meta["canonical"] = a["href"]
+            else: self.links.append(a["href"])
+        if tag not in ("meta", "link"): self.open.append(tag)
+    def handle_endtag(self, tag):
+        if not self.open or self.open.pop() != tag: bad("лишний </%s>" % tag)
+    def handle_data(self, data):
+        if self.open and self.open[-1] == "title": self.title += data
+        elif "main" in self.open: self.text += data
+titles, about = [], []
+seen = {}
+for f in pages:
+    raw = read(f); p = seen[f] = Page(raw)
+    if not raw.startswith("<!doctype html>\n<html lang=\"en\">") or 'name="viewport"' not in raw: bad(f + ": начало страницы")
+    if re.search(r"[{}\[\]]|(^|>)[@=?+-] ", p.text) or "  " in p.text: bad(f + ": разметка в тексте: " + p.text)
+    url = p.meta["og:url"]
+    if url != p.meta["canonical"] or target(url[len(base):]) != f or not url.startswith(base + "/"): bad(f + ": og:url " + url)
+    for k in ("description", "og:description", "og:title", "og:site_name", "og:type"):
+        if not p.meta.get(k): bad(f + ": нет " + k)
+    if p.meta["og:site_name"] not in p.title or "Example" not in p.title: bad(f + ": заголовок без имени из домена: " + p.title)
+    if p.count.get("h1") != 1: bad(f + ": h1 не один")
+    for u in p.links:
+        if not u.startswith("/") or u.startswith("//"): bad(f + ": чужая ссылка " + u)
+        if target(u) not in files: bad(f + ": ссылка в никуда " + u)
+    titles.append(p.title); about.append(p.meta["description"])
+    if p.meta["og:type"] == "article" and len(p.text.split()) < 80: bad(f + ": мало текста, слов %d" % len(p.text.split()))
+if len(set(titles)) != len(pages) or len(set(about)) != len(pages): bad("заголовки или описания повторяются: %s %s" % (titles, about))
+articles = [f for f in pages if seen[f].meta["og:type"] == "article"]
+if not 3 <= len(articles) <= 5: bad("статей %d" % len(articles))
+linked = {target(u) for u in seen["index.html"].links} | {target(u) for f in pages if f != "index.html" for u in seen[f].links}
+if set(pages) - linked: bad("на страницу нет ссылок: %s" % (set(pages) - linked))
+locs = [n.firstChild.data for n in xml.dom.minidom.parseString(read("sitemap.xml")).getElementsByTagName("loc")]
+if sorted(target(u[len(base):]) for u in locs) != pages: bad("карта сайта: %s" % locs)
+everything = "\n".join(f + "\n" + read(f) for f in files).replace(domain, "")
+w = re.search(r"(?i).{0,30}(vpn|vless|proxy|tunnel|xray|wired|mieru|clash).{0,30}", everything)
+if w: bad("слово: " + w.group(0))
+EOF
 }
-t "страница: домен в заголовке, 4 раздела, только свои файлы" srv page_ok
-neutral() { # в том, что видит посторонний, — все тексты целиком, а не только выпавшие
+make_site() { rm -rf "$1"; mkdir -p "$1"; srv site_build "$1" "${3:-blog.example.com}" "$2"; } # папка вид [домен]
+SECRET=/0a1b2c3d4e5f
+if command -v python3 >/dev/null; then
+    pages_ok() {
+        local kind i pids=() bad=0
+        for kind in blog wiki projects; do for i in 1 2 3 4 5; do
+            { make_site "$T/site-$kind-$i" $kind && page_check "$T/site-$kind-$i" blog.example.com $kind; } &
+            pids+=($!)
+        done; done
+        for i in "${pids[@]}"; do wait "$i" || bad=1; done
+        return $bad
+    }
+    t "сайт: 6-8 страниц, ссылки ведут на свои страницы, описания и карта сайта на месте" pages_ok
+    icon_ok() { python3 -c 'import sys, xml.dom.minidom as m; d = m.parse(sys.argv[1]); sys.exit(0 if d.documentElement.tagName == "svg" and d.getElementsByTagName("text")[0].firstChild.data == "E" else 1)' "$T/site-blog-1/favicon.svg"; }
+    t "значок: правильный SVG с первой буквой имени" icon_ok
+else no "python3 не установлен — страницы сайта не проверены"; make_site "$T/site-blog-1" blog; fi
+differ() { # ни один сайт не похож на другой: ни страницами, ни оформлением
+    local i
+    for i in 1 2 3 4 5; do make_site "$T/d-$i" blog; done
+    [[ $(cat "$T"/d-?/index.html | grep -c '^<title>') == 5 && $(for i in 1 2 3 4 5; do (cd "$T/d-$i" && find . -name '*.html' -exec cat {} + | md5sum); done | sort -u | wc -l) == 5 ]] || return 1
+    [[ $(md5sum "$T"/d-?/style.css | cut -d' ' -f1 | sort -u | wc -l) == 5 ]]
+}
+t "у одного домена сайт каждый раз другой" differ
+name_of() { srv eval "site_name $1; echo \"\$REPLY\""; }
+t "имя сайта — из домена" same "$(name_of notes.example.com)|$(name_of vpn.my-place.co.uk)|$(name_of example.org)" "Example|My Place|Example"
+no_name() { local d n; for d in vpn.proxy.net xn--e1afmkfd.xn--p1ai 123.45.example-vpn.com; do n=$(name_of $d); [[ $n =~ ^[A-Z][a-z]+$ && ${n,,} != *vpn* && ${n,,} != *proxy* ]] || { echo "$d: $n"; return 1; }; done; }
+t "домен без подходящего имени: берётся нейтральное" no_name
+neutral() { # все тексты целиком, а не только выпавшие
     local bad
-    bad=$( { sed -n '/^site_text() {/,/^# Готовый сайт/p' server.sh | grep -v '^#'; } | grep -niE 'vpn|proxy|vless|xray|wired|mieru|clash|tunnel|прокси|туннел' | grep -v '^1:')
+    bad=$(sed -n '/^site_text() {/,/^}/p' server.sh | grep -niE 'vpn|proxy|vless|xray|wired|mieru|clash|tunnel|warp|прокси|туннел' | grep -v '^1:')
     [[ -z $bad ]] || { echo "$bad"; return 1; }
 }
-t "страница: нейтральные тексты, ни слова про VPN" neutral
-differ() { [[ $(for _ in 1 2 3 4 5 6; do { site_html blog.example.com notes; site_css "$(rnd 0 359)"; } | md5sum; done | sort -u | wc -l) -ge 5 ]]; }
-t "у одного домена страницы каждый раз разные" srv differ
-if command -v python3 >/dev/null; then
-    xml() { srv site_icon blog.example.com 200 | python3 -c 'import sys, xml.dom.minidom as m; d = m.parse(sys.stdin); sys.exit(0 if d.documentElement.tagName == "svg" and d.getElementsByTagName("text")[0].firstChild.data == "B" else 1)'; }
-    t "значок: правильный SVG с первой буквой домена" xml
-fi
-css_ok() { site_css 200 >"$T/css"; [[ $(tr -cd '{' <"$T/css" | wc -c) == $(tr -cd '}' <"$T/css" | wc -c) ]] && ! grep -nE '\$|:[[:space:]]*;|url\(|@import' "$T/css"; }
-t "стили: скобки сходятся, ничего не грузится со стороны" srv css_ok
+t "тексты нейтральные, ни слова про VPN" neutral
+texts_ok() { # каждая статья: описание, не меньше 6 вариантов, скобки парами, нет знаков, которые сломают HTML
+    local kind n
+    for kind in blog wiki projects; do
+        srv site_text $kind >"$T/text"
+        n=$(grep -c '^@ ' "$T/text")
+        if ((n < 7)) || [[ $(grep -c '^= ' "$T/text") != "$n" ]]; then echo "$kind: статей $n"; return 1; fi
+        ! grep -nE '[<>&"`\\]|.\? \{|[^ ]\{|\}[a-zA-Z]' "$T/text" || return 1
+        ! sed -E 's/\{[^{}]*\}//g' "$T/text" | grep -nE '[{}|]' || return 1
+    done
+    for kind in blog wiki projects; do [[ $(srv site_text about-$kind | wc -l) -ge 5 ]] || return 1; done
+}
+t "тексты: у каждой статьи есть описание, варианты записаны верно" texts_ok
+css_ok() {
+    local f
+    for f in "$T"/site-*/style.css "$T"/d-?/style.css; do
+        same "$(tr -cd '{' <"$f" | wc -c)" "$(tr -cd '}' <"$f" | wc -c)" || return 1
+        ! grep -nE '\$|:[[:space:]]*;|url\(|@import|http' "$f" || return 1
+    done
+}
+t "стили: скобки сходятся, ничего не грузится со стороны" css_ok
+# Настоящий nginx с нашим конфигом. Меняем только порт, сертификат и папку. Вместо Xray — закрытый порт: 502 значит «передал ему»
+if command -v nginx >/dev/null && command -v openssl >/dev/null && command -v curl >/dev/null; then
+    WEB=$T/web PORT=$((20000 + RANDOM % 12000))
+    mkdir -p "$WEB/tmp"
+    make_site "$WEB/site/blog.example.com" wiki
+    for f in xhttp grpc; do cp -R "$WEB/site/blog.example.com" "$WEB/site/$f.example.com"; done
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=blog.example.com -keyout "$WEB/privkey.pem" -out "$WEB/fullchain.pem" 2>/dev/null
+    {
+        ((EUID)) || echo "user root;"
+        printf 'pid %s/pid;\nerror_log %s/error.log;\nevents { }\nhttp {\ninclude /etc/nginx/mime.types;\n' "$WEB" "$WEB"
+        for f in client_body proxy fastcgi uwsgi scgi; do echo "${f}_temp_path $WEB/tmp/$f;"; done
+        { srv render_nginx_https blog.example.com $SECRET $((PORT + 1)) "" none
+          srv render_nginx_https xhttp.example.com $XPATH $((PORT + 2)) "" none "" xhttp
+          srv render_nginx_https grpc.example.com $GRPC $((PORT + 3)) "" none "" grpc; } |
+            sed "s#listen 443 ssl#listen 127.0.0.1:$PORT ssl#; s#/etc/letsencrypt/live/[a-z.]*#$WEB#; s#/var/www/wired-site#$WEB/site#"
+        echo "}"
+    } >"$WEB/nginx.conf"
+    nginx -p "$WEB" -c "$WEB/nginx.conf" -g 'daemon off;' >"$WEB/out" 2>&1 &
+    NGINX=$! FAKE=""
+    # Вместо Xray для XHTTP: без x_padding ошибка с лишним заголовком, как у настоящего
+    if command -v python3 >/dev/null; then
+        python3 - $((PORT + 2)) >/dev/null 2>&1 <<'EOF' &
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        size = len(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        self.send_response(200 if "x_padding=X" in self.headers.get("Referer", "") or self.command == "OPTIONS" else 400)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(b"%s %s %d" % (self.headers["Host"].encode(), self.path.encode(), size))
+    do_POST = do_OPTIONS = do_GET
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+EOF
+        FAKE=$!
+    fi
+    trap 'kill $NGINX $FAKE 2>/dev/null; wait $NGINX $FAKE 2>/dev/null; rm -rf "$T"' EXIT
+    HOST=blog
+    get() { curl -sk -m 5 --http1.1 --resolve "$HOST.example.com:$PORT:127.0.0.1" -o "$WEB/body" -D "$WEB/head" -w '%{http_code} %{content_type}' "${@:2}" "https://$HOST.example.com:$PORT$1"; } # путь [параметры curl]
+    up() { local i; for i in 1 2 3 4 5 6 7 8 9 10; do [[ $(get /) != 000* ]] && return 0; sleep 0.2; done; cat "$WEB/out" "$WEB/error.log"; return 1; }
+    t "nginx запустился с нашим конфигом" up
+    all_open() {
+        local u n=0
+        while IFS= read -r u; do
+            n=$((n + 1))
+            if [[ $(get "$u") != "200 text/html" ]] || ! grep -qF "<meta property=\"og:url\" content=\"https://blog.example.com$u\">" "$WEB/body"; then echo "$u: $(get "$u")"; return 1; fi
+        done < <(sed -n 's#.*<loc>https://blog.example.com\(.*\)</loc>.*#\1#p' "$WEB/site/blog.example.com/sitemap.xml")
+        ((n >= 6)) || { echo "страниц в карте: $n"; return 1; }
+    }
+    t "nginx: главная и все страницы из карты сайта — 200" all_open
+    t "nginx: robots.txt, sitemap.xml, стили и значок — 200" same "$(for f in robots.txt sitemap.xml style.css favicon.svg; do get /$f; echo; done | paste -sd '|')" "200 text/plain|200 text/xml|200 text/css|200 image/svg+xml"
+    t "nginx: чего нет, то 404" same "$(for f in /nope /nope/ /docs/nope.html /index.php /.env $SECRET/ ${SECRET}x; do get "$f"; echo; done | sort | uniq -c | tr -s ' ')" " 7 404 text/html"
+    UP=(-H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==')
+    hidden() { local a b; get /nope >/dev/null; a=$(<"$WEB/body"); get $SECRET >/dev/null; b=$(<"$WEB/body"); same "$(get $SECRET) $(get $SECRET "${UP[@]}" -H 'Upgrade: h2c') $b" "404 text/html 404 text/html $a"; }
+    t "nginx: секретный путь без Upgrade: websocket — такая же 404" hidden
+    t "nginx: с Upgrade: websocket запрос уходит в Xray" same "$(get $SECRET "${UP[@]}" -H 'Upgrade: websocket')" "502 text/html"
+    t "nginx: на обычной странице Upgrade ничего не меняет" same "$(get / "${UP[@]}" -H 'Upgrade: websocket')" "200 text/html"
+    foreign() { # адрес [параметры curl] — ответ не отличить от ответа на любой неизвестный адрес: код, заголовки, текст
+        get /nope >/dev/null; grep -v '^Date' "$WEB/head" >"$WEB/usual"; cat "$WEB/body" >>"$WEB/usual"
+        get "$@" >/dev/null; diff "$WEB/usual" <(grep -v '^Date' "$WEB/head"; cat "$WEB/body")
+    }
+    PAD=(-H "Referer: https://xhttp.example.com/?x_padding=$(printf 'X%.0s' {1..100})")
+    if [[ -n $FAKE ]]; then
+        HOST=xhttp t "XHTTP: сайт открывается" same "$(HOST=xhttp get /)" "200 text/html"
+        for f in $XPATH $XPATH/ $XPATH/s/0 ${XPATH}x; do HOST=xhttp t "XHTTP: чужой запрос ${f/$XPATH/путь} — обычная 404" foreign "$f"; done
+        HOST=xhttp t "XHTTP: чужой POST и OPTIONS — обычная 404" eval "foreign $XPATH/s/0 -d x && foreign $XPATH/s/0 -X OPTIONS -H 'Access-Control-Request-Method: POST'"
+        big() { head -c 3000000 /dev/zero >"$T/big"; same "$(get $XPATH/s/0 "${PAD[@]}" --data-binary "@$T/big") $(<"$WEB/body")" "200  xhttp.example.com $XPATH/s/0 3000000"; }
+        HOST=xhttp t "XHTTP: запрос клиента доходит до Xray, 3 МБ не отрезаются" big
+        hushed() { same "$(get $XPATH/s/0 -H 'Referer: https://xhttp.example.com/?x_padding=')" "404 text/html" && not grep -i access-control "$WEB/head"; }
+        HOST=xhttp t "XHTTP: ошибка Xray наружу не видна" hushed
+    fi
+    AS=(-H 'Content-Type: application/grpc' -H 'TE: trailers' -X POST)
+    HOST=grpc t "gRPC: сайт открывается" same "$(HOST=grpc get /)" "200 text/html"
+    HOST=grpc t "gRPC: чужой запрос — обычная 404" eval "foreign /$GRPC/Tun && foreign /$GRPC/Tun -d x && foreign /$GRPC && foreign /$GRPC/Tun/x"
+    HOST=grpc t "gRPC: другие адреса службы — 404 и клиенту" eval "foreign /$GRPC/Stream \"\${AS[@]}\" && foreign /other/Tun \"\${AS[@]}\""
+    HOST=grpc t "gRPC: запрос клиента уходит в Xray" same "$(HOST=grpc; for f in Tun TunMulti; do get /$GRPC/$f "${AS[@]}" --data-binary ''; echo; done | cut -d ' ' -f 1 | paste -sd ' ')" "502 502"
+    if [[ $(curl -V) == *HTTP2* ]]; then
+        HOST=grpc t "gRPC: домен отвечает по HTTP/2" same "$(HOST=grpc get / --http2 -w '%{http_version}')" 2
+    else no "curl без HTTP/2 — у gRPC он не проверен"; fi
+    kill $NGINX $FAKE 2>/dev/null
+else no "nginx, openssl или curl не установлен — ответы сайта не проверены"; fi
 site() { srv eval "exec 3</dev/null; ST=(); $1; YES=1; choose_site; echo \"\$O_SITE \$O_DECOY\""; } # что было и что задано → выбор
 t "новая установка: простой сайт" same "$(site :)" "page "
 t "установка из прежних версий: переадресация остаётся" same "$(site 'ST[DECOY]=https://example.com/')" "redirect https://example.com/"
@@ -185,12 +445,19 @@ t "меню: Enter — простой сайт, адрес не спрашива
 echo "Профиль Clash и адреса Cloudflare"
 clash() { srv eval "ST[CF_IPS]='$1'; render_clash $2 $3"; } # адреса vless mieru
 clash "104.16.0.1 104.16.0.2" 1 1 >"$T/c-both"; clash "104.16.0.1 104.16.0.2" 1 0 >"$T/c-vless"; clash "" 1 0 >"$T/c-domain"; clash "" 0 1 >"$T/c-mieru"
+for w in xhttp grpc; do way $w "ST[CF_IPS]='104.16.0.1 104.16.0.2'; render_clash 1 1" >"$T/c-$w"; done # их проверят и все общие проверки ниже
 group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | awk -v g="$2" '$1 == "-" { on = ($3 == g); next } /^    / && on' | sed 's/^ *//' | paste -sd ' '; } # файл группа
 field() { grep -E "^ +$2: " "$T/$1" | sed 's/.*: //' | sort | uniq -c | tr -s ' ' | sed 's/^ //' | paste -sd ' '; }
 CHECK="url: https://www.gstatic.com/generate_204 interval: 120 lazy: false tolerance: 50"
 KNOWN=$(sed -n 's/^readonly CF_KNOWN="\(.*\)"$/\1/p' server.sh)
 CF8="vless-cf-1, vless-cf-2, vless-cf-3, vless-cf-4, vless-cf-5, vless-cf-6, vless-cf-7, vless-cf-8"
 t "WIRED: адреса Cloudflare, потом mieru, домен последним" same "$(group c-both WIRED)" "type: fallback proxies: [$CF8, mieru, vless-ws] $CHECK"
+t "WIRED с XHTTP и gRPC: порядок тот же" same "$(group c-xhttp WIRED) | $(group c-grpc WIRED)" "type: fallback proxies: [$CF8, mieru, vless-xhttp] $CHECK | type: fallback proxies: [$CF8, mieru, vless-grpc] $CHECK"
+node() { sed -n '/^  - name: vless-cf-2$/,/^  - name: /p' "$T/$1" | sed '1,/skip-cert-verify/d; $d' | sed 's/^    //' | paste -sd '|'; } # чем узел отличается от других способов
+t "узлы WebSocket, XHTTP и gRPC" same "$(node c-both) $(node c-xhttp) $(node c-grpc)" \
+    "ws-opts:|  path: /0a1b2c3d4e5f|  headers:|    Host: vpn.example.com alpn: [h2]|xhttp-opts:|  path: $XPATH|  host: vpn.example.com|  mode: auto grpc-opts:|  grpc-service-name: \"$GRPC\""
+the_rest() { local w; for w in xhttp grpc; do diff <(sed '/^    network: /,/^  - name: \|^$/{/^    \(network\|alpn\|ws-opts\|xhttp-opts\|grpc-opts\): \?/d; /^      /d}; s/vless-ws/vless-any/' "$T/c-both") <(sed '/^    network: /,/^  - name: \|^$/{/^    \(network\|alpn\|ws-opts\|xhttp-opts\|grpc-opts\): \?/d; /^      /d}; s/vless-'$w'/vless-any/' "$T/c-$w") || return 1; done; }
+t "остальной профиль от способа не зависит: DNS, адреса, группа, правила" the_rest
 t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [$CF8, vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
 flat() { local f; for f in "$T"/c-*; do same "$(sed -n '/^proxy-groups:/,/^rules:/s/^  - name: //p' "$f")" WIRED && ! grep -n CLOUDFLARE "$f" || return 1; done; }
 t "группа одна, вложенной CLOUDFLARE нет" flat
@@ -292,8 +559,13 @@ case "$*" in
     *9.9.9.9/dns-query?dns=AAABAAABAAAAAAAAA3Zwbg*) printf '\0\0\x81\x80\0\1\0\1\0\0\0\0\3vpn\7example\3com\0\0\1\0\1\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\x68\x10\0\3' ;;
     *--resolve*)
         ip="$*"; ip=${ip#*:443:}; ip=${ip%% *}; echo "$ip" >>"$ASKED"
-        [[ "$*" == *"https://vpn.example.com/0a1b2c3d4e5f" ]] || exit 3
-        for a in $ALIVE; do [[ $ip != ${a%=*} ]] || { printf '%s 101 0.%03d\n' "$ip" "${a#*=}"; exit 28; }; done
+        case "$*" in # WebSocket по секретному пути, а для XHTTP и gRPC — просто сайт
+            *"Upgrade: websocket"*"https://vpn.example.com/0a1b2c3d4e5f") good=101 ;;
+            *Upgrade*) exit 3 ;;
+            *"https://vpn.example.com/") good=${SITE:-200} ;;
+            *) exit 3 ;;
+        esac
+        for a in $ALIVE; do [[ $ip != ${a%=*} ]] || { printf '%s %s 0.%03d\n' "$ip" $good "${a#*=}"; exit 28; }; done
         echo "$ip ${CODE:-000} 0.000"; exit 28 ;;
     *-sv*) echo "*   Trying ${TRY:-104.16.0.1}:443..." >&2 ;;
 esac
@@ -318,14 +590,15 @@ t "кандидаты: три DoH, DNS зоны, общий список и сл
 MIX="172.67.160.1=300 104.16.0.3=250 104.21.32.1=80 104.16.0.1=120 104.16.0.4=130"
 t "рабочие адреса по возрастанию задержки" same "$(ALIVE=$MIX probe "${WHO[@]}" 2>/dev/null | tr -s ' ' | paste -sd ';')" "104.21.32.1 80 мс;104.16.0.1 120 мс;104.16.0.4 130 мс;104.16.0.3 250 мс;172.67.160.1 300 мс"
 says() { # код текст, потом команда
-    local code=$1 text=$2 out rc=0
+    local code=$1 phrase=$2 out rc=0
     shift 2
     out=$("$@" 2>&1) || rc=$?
-    [[ $rc == "$code" && $out == *"$text"* ]] || { echo "код $rc, вывод: $out"; return 1; }
+    [[ $rc == "$code" && $out == *"$phrase"* ]] || { echo "код $rc, вывод: $out"; return 1; }
 }
 t "никто не ответил: код 1" says 1 "Ни один адрес не ответил" probe "${WHO[@]}"
 CODE=404 t "отвечает 404: дело в пути, а не в провайдере" says 1 "кодом 404 вместо 101" probe "${WHO[@]}"
-t "без параметров и с чужими: ошибка" says 2 "нужны --domain и --path" probe
+CODE=521 t "без пути проверяется сайт домена" says 1 "кодом 521 вместо 200" probe --domain vpn.example.com
+t "без параметров: ошибка" says 2 "нужен --domain" probe
 t "неизвестный параметр: ошибка" says 2 "неизвестный параметр" probe --foo
 # Переписанный профиль должен совпасть до буквы с тем, что сделал бы server.sh с этими адресами
 want() { srv eval "cf_pool() { echo '104.21.32.1 104.16.0.1 104.16.0.4 104.16.0.3 172.67.160.1'; }; ST[CF_IPS]=; render_clash $1 $2"; }
@@ -337,6 +610,9 @@ rewritten() { # чем: файл ожидаемое
 }
 t "профиль: только рабочие адреса, остальное прежнее, копия сохранена" rewritten write_sh c-both want-1
 t "профиль без mieru" rewritten write_sh c-vless want-0
+for w in xhttp grpc; do way $w "cf_pool() { echo '104.21.32.1 104.16.0.1 104.16.0.4 104.16.0.3 172.67.160.1'; }; ST[CF_IPS]=; render_clash 1 1" >"$T/want-$w"; done
+t "профиль XHTTP: путь WebSocket не нужен" rewritten write_sh c-xhttp want-xhttp
+SITE=302 t "профиль gRPC, на домене переадресация" rewritten write_sh c-grpc want-grpc
 # Старый профиль с вложенной группой, списками в столбик, кавычками и переносами Windows
 old_style() { sed -E '/^  - name: WIRED/i\  - name: CLOUDFLARE\n    type: url-test\n    proxies:\n      - "vless-cf-1"\n      - "vless-cf-2"\n      - "vless-cf-3"\n    url: x' "$1" | sed -E 's/^(  - name: )(vless-cf-[0-9]+)$/\1"\2"/; s/$/\r/'; }
 old_style "$T/c-both" >"$T/c-old"
@@ -362,7 +638,7 @@ function Invoke-Parallel($Code, $Items) {
     if ("$Code" -match 'HttpWebRequest') { '104.16.0.1', '192.0.2.10', '104.16.0.2', '104.16.0.3', '104.16.0.4'; return }
     $alive = @{}; foreach ($a in "$env:ALIVE".Split(' ')) { if ($a) { $k, $v = $a.Split('='); $alive[$k] = [int]$v } }
     Set-Content $env:ASKED @($Items | ForEach-Object { $_[0] })
-    foreach ($i in $Items) { [pscustomobject]@{ Ip = $i[0]; Code = $(if ($alive[$i[0]]) { 101 } else { [int]$env:CODE }); Ms = [int]$alive[$i[0]] } }
+    foreach ($i in $Items) { [pscustomobject]@{ Ip = $i[0]; Code = $(if ($alive[$i[0]]) { if ($i[2] -eq '/') { [int]"0$env:SITE" + 200 * !$env:SITE } else { 101 } } else { [int]$env:CODE }); Ms = [int]$alive[$i[0]] } }
 }
 try { Invoke-Main $args } catch { Write-Note "Ошибка: $($_.Exception.Message)"; $Rc = 2 }
 exit $Rc
@@ -372,12 +648,14 @@ EOF
     t "PowerShell: рабочие адреса по возрастанию задержки" same "$(ALIVE=$MIX probe "${WHO[@]}" | grep мс | tr -s ' ' | paste -sd ';')" "104.21.32.1 80 мс;104.16.0.1 120 мс;104.16.0.4 130 мс;104.16.0.3 250 мс;172.67.160.1 300 мс"
     t "PowerShell: профиль" rewritten write_sh c-both want-1
     t "PowerShell: старый профиль" rewritten write_sh c-old want-old
+    t "PowerShell: профиль XHTTP" rewritten write_sh c-xhttp want-xhttp
+    SITE=302 t "PowerShell: профиль gRPC, на домене переадресация" rewritten write_sh c-grpc want-grpc
     t "PowerShell: рабочих адресов нет" kept 1 "Профиль не изменён" probe
     CODE=404 t "PowerShell: отвечает 404" says 1 "кодом 404 вместо 101" probe "${WHO[@]}"
     ALIVE=$MIX TUNNEL="Meta Tunnel" t "PowerShell: включён VPN" kept 2 "включён VPN (Meta Tunnel)" probe
     ALIVE=$MIX t "PowerShell: другой домен" kept 2 "другой домен" probe --domain other.example.com
     t "PowerShell: восемь быстрых" eight
-    t "PowerShell: без параметров ошибка" says 2 "нужны --domain и --path" pwsh -NoProfile -File $PS1
+    t "PowerShell: без параметров ошибка" says 2 "нужен --domain" pwsh -NoProfile -File $PS1
 else no "PowerShell не установлен — cf-probe.ps1 не запускался"; fi
 
 echo "Подписка"
