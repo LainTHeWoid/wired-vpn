@@ -10,3 +10,12 @@ vless.txt
 mieru.txt
 mieru-client.json
 wired-report.txt
+*.yaml.bak
+*-domain-default.yaml
+*-domain-chrome.yaml
+*-domain-safari.yaml
+*-ip-default.yaml
+*-ip-chrome.yaml
+*-ip-safari.yaml
+results-*.csv
+__pycache__/

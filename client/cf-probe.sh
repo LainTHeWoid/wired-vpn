@@ -1,5 +1,5 @@
 #!/bin/sh
-# WIRED VPN 0.2.4 — какие адреса Cloudflare открываются из вашей сети (Linux, macOS; для Windows — cf-probe.ps1)
+# WIRED VPN 0.2.5 — какие адреса Cloudflare открываются из вашей сети (Linux, macOS; для Windows — cf-probe.ps1)
 #
 #   sh cf-probe.sh --domain notes.example.com --path /секретный-путь
 #   sh cf-probe.sh --write-clash clash.yaml       домен и путь возьмёт из профиля
@@ -23,7 +23,8 @@ note() { printf '%s\n' "$*" >&2; }
 die() { note "Ошибка: $*"; exit 2; }
 usage() {
     cat <<'EOF'
-Проверяет из вашей сети, через какие адреса Cloudflare открывается VPN. Запускайте с выключенным VPN.
+Проверяет ответ сайта или Upgrade WebSocket через Cloudflare. Передачу данных VLESS не проверяет.
+Запускайте с выключенным VPN.
 
   --domain ДОМЕН        домен VLESS
   --path /ПУТЬ          секретный путь WebSocket: в ссылке vless:// это path (%2F — это /).
@@ -37,7 +38,7 @@ EOF
 }
 
 # ---------- откуда берутся адреса ----------
-net_curl() { curl -s --noproxy '*' "$@" 2>/dev/null; } # мимо системного прокси: нужна сеть провайдера
+net_curl() { curl -q -s --noproxy '*' "$@" 2>/dev/null; } # без .curlrc и системного прокси
 
 doh() { # адрес_сервиса — IPv4 домена
     net_curl -m 4 -H 'accept: application/dns-json' "$1?name=$domain&type=A" |
@@ -143,7 +144,7 @@ tunnel() { # чем занят путь к Cloudflare, если это VPN. Ин
         sed -nE 's/.* dev ([^ ]+).*/\1/p; s/^ *interface: ([^ ]+).*/\1/p' | head -n 1)
     case $dev in tun* | utun* | tap* | wg* | tailscale* | [Mm]eta* | [Mm]ihomo* | *WARP*) echo "$dev"; return 0 ;; esac
     # Clash и sing-box подставляют вместо настоящих адресов 198.18.0.0/15
-    if curl -sv -m 2 --noproxy '*' -o /dev/null "https://$domain/" 2>&1 | grep -qE 'Trying 198\.1[89]\.'; then echo "fake-ip"; fi
+    if curl -q -sv -m 2 --noproxy '*' -o /dev/null "https://$domain/" 2>&1 | grep -qE 'Trying 198\.1[89]\.'; then echo "fake-ip"; fi
 }
 
 # ---------- профиль Clash ----------
@@ -152,6 +153,16 @@ in_profile() { # servername|network|path — значение у первого 
         { sub(/\r$/, "") }
         /^ *- name:/ { if (on) exit; on = /^ *- name: *["'\'']?vless-cf-[0-9]+["'\'']? *$/; next }
         on && $1 == key { v = $2; gsub(/["'\'']/, "", v); print v; exit }' "$profile"
+}
+
+# Копировать первый узел можно только в однородном профиле. Сравниваем все поля, кроме имени и адреса.
+uniform_nodes() {
+    awk '
+        { sub(/\r$/, ""); match($0, /^ */); indent = RLENGTH }
+        node && (NF == 0 || indent <= depth) { node = 0 }
+        /^ *- name: *["'\'']?vless-cf-[0-9]+["'\'']? *$/ { node = ++n; depth = indent; next }
+        node && !/^ +server:/ { body[node] = body[node] $0 "\n" }
+        END { for (i = 2; i <= n; i++) if (body[i] != body[1]) exit 1 }' "$profile"
 }
 
 # Узлы vless-cf-* заменяем копиями первого из них, меняются только имя и адрес. Так же списки в группах
@@ -209,6 +220,7 @@ main() {
         d=$(in_profile servername) p=$(in_profile path)
         case $(in_profile network) in xhttp | grpc) p=/ ;; esac
         if [ -z "$d" ] || [ -z "$p" ]; then die "в $profile нет узлов vless-cf-1, vless-cf-2… Возьмите свежий clash.yaml с сервера"; fi
+        uniform_nodes || die "профиль не изменён: настройки узлов vless-cf-* различаются. Для проверки без записи используйте --domain"
         domain=${domain:-$d} path=${path:-$p}
     fi
     [ -n "$domain" ] || die "нужен --domain или --write-clash. Справка: --help"
@@ -247,7 +259,7 @@ main() {
         [ -z "$profile" ] || note "Профиль не изменён"
         exit 1
     fi
-    note "Работают ($(($(wc -l <"$tmp/alive")))):"
+    note "Ответили ($(($(wc -l <"$tmp/alive")))). Передача данных VLESS не проверялась."
     awk '{ printf "%-15s %5d мс\n", $1, $2 }' "$tmp/alive"
     [ -n "$profile" ] || exit 0
 

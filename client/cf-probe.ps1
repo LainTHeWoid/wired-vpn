@@ -1,4 +1,4 @@
-﻿# WIRED VPN 0.2.4 — какие адреса Cloudflare открываются из вашей сети (Windows; для Linux и macOS — cf-probe.sh)
+﻿# WIRED VPN 0.2.5 — какие адреса Cloudflare открываются из вашей сети (Windows; для Linux и macOS — cf-probe.sh)
 #
 #   powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --domain notes.example.com --path /секретный-путь
 #   powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --write-clash clash.yaml       домен и путь возьмёт из профиля
@@ -19,7 +19,8 @@ $Jobs = 32        # проверок одновременно
 $Keep = 8         # столько адресов попадёт в профиль
 
 $Usage = @'
-Проверяет из вашей сети, через какие адреса Cloudflare открывается VPN. Запускайте с выключенным VPN.
+Проверяет ответ сайта или Upgrade WebSocket через Cloudflare. Передачу данных VLESS не проверяет.
+Запускайте с выключенным VPN.
 
   --domain ДОМЕН        домен VLESS
   --path /ПУТЬ          секретный путь WebSocket: в ссылке vless:// это path (%2F — это /).
@@ -127,8 +128,14 @@ $ProbeCode = {
                 $bytes = [Text.Encoding]::ASCII.GetBytes($ask)
                 $tls.Write($bytes, 0, $bytes.Length)
                 $buf = New-Object byte[] 64
-                $got = $tls.ReadAsync($buf, 0, 64)
-                if ($got.Wait((& $left)) -and [Text.Encoding]::ASCII.GetString($buf, 0, $got.Result) -match '^HTTP/1\.1 (\d{3})') { $code = [int]$Matches[1] }
+                # Строка статуса может прийти несколькими чтениями.
+                $offset = 0
+                while ($offset -lt 12 -and $clock.ElapsedMilliseconds -lt $Ms) {
+                    $got = $tls.ReadAsync($buf, $offset, $buf.Length - $offset)
+                    if (-not $got.Wait((& $left)) -or $got.Result -eq 0) { break }
+                    $offset += $got.Result
+                }
+                if ([Text.Encoding]::ASCII.GetString($buf, 0, $offset) -match '^HTTP/1\.1 (\d{3})') { $code = [int]$Matches[1] }
             }
         }
     } catch { } finally { $tcp.Close() }
@@ -161,6 +168,25 @@ function Get-ProfileValue([string]$Text, [string]$Key) { # servername|network|pa
         if ($line -match '^ *- name:') { if ($on) { return }; $on = $line -match "^ *- name: *$CfName *$"; continue }
         if ($on -and $line -match "^ *${Key}: *(.*?) *$") { return $Matches[1] -replace '["'']', '' }
     }
+}
+
+# Не размножать, например, отпечаток первого узла на весь список.
+function Test-UniformNodes([string]$Text) {
+    $nodes = [Collections.Generic.List[string]]::new()
+    $node = $false
+    foreach ($line in $Text -split '\r?\n') {
+        $indent = $line.Length - $line.TrimStart(' ').Length
+        if ($node -and (-not $line.Trim() -or $indent -le $depth)) { $node = $false }
+        if ($line -match "^ *- name: *$CfName *$") {
+            $depth = $indent
+            $node = $true
+            $nodes.Add('')
+        } elseif ($node -and $line -notmatch '^ +server:') {
+            $nodes[$nodes.Count - 1] += $line + "`n"
+        }
+    }
+    foreach ($body in $nodes) { if ($body -cne $nodes[0]) { return $false } }
+    return $true
 }
 
 # Узлы vless-cf-* заменяем копиями первого из них, меняются только имя и адрес. Так же списки в группах
@@ -231,6 +257,7 @@ function Invoke-Main([string[]]$Argv) {
         $d = Get-ProfileValue $text 'servername'; $p = Get-ProfileValue $text 'path'
         if ((Get-ProfileValue $text 'network') -in 'xhttp', 'grpc') { $p = '/' }
         if (-not $d -or -not $p) { throw "в $file нет узлов vless-cf-1, vless-cf-2… Возьмите свежий clash.yaml с сервера" }
+        if (-not (Test-UniformNodes $text)) { throw 'профиль не изменён: настройки узлов vless-cf-* различаются. Для проверки без записи используйте --domain' }
         if (-not $domain) { $domain = $d }
         if (-not $path) { $path = $p }
     }
@@ -264,7 +291,7 @@ function Invoke-Main([string[]]$Argv) {
         if ($file) { Write-Note 'Профиль не изменён' }
         return
     }
-    Write-Note "Работают ($($alive.Count)):"
+    Write-Note "Ответили ($($alive.Count)). Передача данных VLESS не проверялась."
     $alive | ForEach-Object { '{0,-15} {1,5} мс' -f $_.Ip, $_.Ms }
     if (-not $file) { $script:Rc = 0; return }
 

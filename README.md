@@ -1,4 +1,4 @@
-# WIRED VPN 0.2.4
+# WIRED VPN 0.2.5
 
 [![tests](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml/badge.svg)](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml)
 
@@ -16,7 +16,7 @@
 Нужен VPS с Ubuntu 22.04+ или Debian 12+ и root-доступом.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.4/install.sh -o /root/wired-install.sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.5/install.sh -o /root/wired-install.sh
 sh /root/wired-install.sh
 ```
 
@@ -25,7 +25,7 @@ sh /root/wired-install.sh
 Если заходите под обычным пользователем, а не root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.4/install.sh -o /tmp/wired-install.sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.5/install.sh -o /tmp/wired-install.sh
 sudo sh /tmp/wired-install.sh
 ```
 
@@ -66,7 +66,7 @@ wired-vpn install-vless --transport grpc --yes
 - XHTTP появился в ядре mihomo 1.19.22. В более старом Clash профиль откроется, но узлы VLESS работать не будут. Если обновить его нельзя, возьмите ссылку `vless://` в клиент на ядре Xray, например v2rayN. Karing и другие клиенты проверьте сами: поддержка зависит от версии.
 - Если gRPC в Cloudflare выключен, Cloudflare отвечает на такие запросы кодом 403. Это покажет `wired-vpn status`.
 - На Ubuntu 22.04 gRPC не предлагается: её nginx 1.18 обрывает короткие соединения gRPC, и сайты открывались бы через раз. Подойдёт Ubuntu 24.04, Debian 12 или новее. WebSocket и XHTTP работают везде.
-- Для gRPC установщик включает HTTP/2 у вашего домена. В nginx до версии 1.25.1 он включается сразу для всех сайтов на порту 443, работать им это не мешает.
+- Для gRPC и XHTTP установщик включает HTTP/2 у вашего домена. В nginx до версии 1.25.1 он включается сразу для всех сайтов на порту 443. Для прямого подключения XHTTP это важно, так как клиент запрашивает `h2`.
 
 ### Сменить домен VLESS
 
@@ -119,14 +119,14 @@ wired-vpn install-vless --transport grpc --yes
 Windows, в PowerShell:
 
 ```powershell
-iwr -UseBasicParsing https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.4/client/cf-probe.ps1 -OutFile cf-probe.ps1
+iwr -UseBasicParsing https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.5/client/cf-probe.ps1 -OutFile cf-probe.ps1
 powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --write-clash clash.yaml
 ```
 
 Linux и macOS:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.4/client/cf-probe.sh
+curl -fsSLO https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.5/client/cf-probe.sh
 sh cf-probe.sh --write-clash clash.yaml
 ```
 
@@ -135,12 +135,16 @@ sh cf-probe.sh --write-clash clash.yaml
 Только посмотреть, без профиля: `--domain notes.example.com --path /секретный-путь`. Путь есть в ссылке `vless://` после `path=`, `%2F` в нём означает `/`. Для XHTTP и gRPC хватит `--domain`.
 
 - Адреса берутся у `1.1.1.1`, `8.8.8.8`, `9.9.9.9` и DNS-серверов зоны, из списка установщика и случайные из сетей Cloudflare. Поэтому второй запуск найдёт новые.
-- Адрес рабочий, если за 3 секунды открылись TLS с вашим доменом и WebSocket (ответ `101`). С XHTTP и gRPC проверяется только, открывается ли сайт домена. Работает ли сам VPN, покажет `wired-vpn status`.
-- В профиле меняются только адреса. UUID, путь, `servername` и `Host` остаются. Прежний файл лежит рядом: `clash.yaml.bak`.
+- Для WebSocket скрипт ждёт TLS и ответ `101` в течение трёх секунд. Для XHTTP и gRPC проверяется только сайт. Команда `wired-vpn status` проверяет транспорт со стороны сервера. Ни одна из этих проверок не передаёт пользовательские данные через VLESS.
+- В профиле меняются адреса и список узлов. UUID, путь, `servername` и `Host` остаются. Резервная копия `clash.yaml.bak` тоже содержит ключи. Локальная версия из этой папки откажется перезаписывать узлы с разными настройками, например с разными отпечатками.
 - Если VPN включён, проверяется не ваш провайдер. Скрипт это заметит и профиль менять не станет.
 - Скорость он не измеряет. Бывает, что провайдер обрывает соединение после первых килобайт: адрес проверку прошёл, а сайты не грузятся. Такой удалите из профиля.
 
-DNS в профиле: `1.1.1.1` и `8.8.8.8`, по HTTPS и обычный. Имена российских сайтов идут туда напрямую, остальные через VPN.
+Основные запросы DNS идут через группу `WIRED` по HTTPS. Для имён серверов и прямых маршрутов используются отдельные резолверы, включая обычный DNS.
+
+### Сайт работает, а через VPN передача обрывается
+
+[Проверка VLESS из своей сети](docs/vless-lab.md) помогает отдельно проверить домен, IP и TLS на одном узле. Утилита `client/vless_lab.py` читает локальный профиль и создаёт новые файлы за пределами проекта. Утилита `client/measure.py` проверяет короткие и длительные загрузки через Mihomo. Установка на сервер и изменения Cloudflare для этого не нужны.
 
 ### Три варианта mieru
 
@@ -200,7 +204,7 @@ sudo sh install.sh install-vless --domain vpn.example.com --yes
 ```yaml
 #cloud-config
 runcmd:
-  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.4/install.sh && sh /root/wired-install.sh install-mieru --yes
+  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.5/install.sh && sh /root/wired-install.sh install-mieru --yes
 ```
 
 **Скрипт в панели** (Startup script, запускается от root):
@@ -208,7 +212,7 @@ runcmd:
 ```sh
 #!/bin/sh
 set -e
-curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.4/install.sh
+curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.5/install.sh
 sh /root/wired-install.sh install-mieru --yes
 ```
 

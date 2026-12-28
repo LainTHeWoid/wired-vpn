@@ -93,6 +93,10 @@ t "нет чужих публичных IP" public_ips
 uuids() { ! grep -nHoiE '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b' "${FILES[@]}" | grep -v '11111111-2222-4333-8444-555555555555'; }
 t "нет настоящих UUID" uuids
 
+if python3 -B -c 'import yaml' 2>/dev/null; then
+    t "профили VLESS и измерения (Python)" python3 -B tests/test_vless_lab.py
+else no "нет Python 3 с PyYAML — проверка лабораторных профилей пропущена"; fi
+
 echo "Конфиги и ссылки"
 # Каждая функция работает с настоящим server.sh, данные выдуманные
 # shellcheck disable=SC1091,SC2034
@@ -165,10 +169,34 @@ if command -v python3 >/dev/null; then
 fi
 route() { srv eval "nginx_ge() { $2; }; render_nginx_https vpn.example.com $3 10005 '' reject '' $1"; } # способ новый_ли_nginx секрет
 t "nginx: без способа — WebSocket, как раньше" same "$(srv render_nginx_https vpn.example.com /p 10000 "" none)" "$(srv render_nginx_https vpn.example.com /p 10000 "" none "" ws)"
-t "nginx: XHTTP — адреса начинаются с пути, WebSocket не нужен" same "$(route xhttp true $XPATH | grep -cE "location (= $XPATH|\^~ $XPATH/) \{|proxy_pass http://127.0.0.1:10005;|proxy_http_version 1.1;|http_upgrade|http2")" 4
+t "nginx: XHTTP — адреса начинаются с пути, WebSocket не нужен" same "$(route xhttp true $XPATH | grep -cE "location (= $XPATH|\^~ $XPATH/) \{|proxy_pass http://127.0.0.1:10005;|proxy_http_version 1.1;|http_upgrade")" 4
+t "nginx: XHTTP принимает h2 из профиля на новом и старом nginx" same "$(route xhttp true $XPATH | grep http2 | xargs) | $(route xhttp false $XPATH | grep http2 | xargs)" "http2 on; | listen 443 ssl http2;"
+t "nginx: WebSocket по-прежнему через HTTP/1.1" not grep -q http2 <<<"$(route ws true /p)"
 t "nginx: gRPC — два точных адреса и только grpc_pass" same "$(route grpc true $GRPC | grep -E 'location ~|_pass' | tr -s ' ')" " location ~ ^/$GRPC/Tun(Multi)?\$ {"$'\n'" grpc_pass grpc://127.0.0.1:10005;"
 t "nginx: HTTP/2 включён только у нашего домена, новый nginx" same "$(route grpc true $GRPC | grep -E 'http2|listen' | tr -s ' ' | paste -sd ' ')" " listen 443 ssl default_server;  listen 443 ssl;  http2 on;"
 t "nginx: HTTP/2 по-старому, до 1.25.1" same "$(route grpc false $GRPC | grep -E 'http2|listen' | tr -s ' ' | paste -sd ' ')" " listen 443 ssl default_server;  listen 443 ssl http2;"
+echo "Проверка транспорта без реальной сети"
+grpc_reply() {
+    REPLY_HEADERS=$1 REPLY_RC=${2:-0} srv eval 'curl() { printf "%b" "$REPLY_HEADERS"; return "$REPLY_RC"; }; grpc_code vpn.example.com test'
+}
+H2='HTTP/2 200\r\nContent-Type: application/grpc\r\n'
+t "gRPC: после 103 статус 0 в трейлерах" same "$(grpc_reply "HTTP/2 103\r\n\r\n$H2\r\nGrpc-Status: 0\r\n")" 200
+t "gRPC: неизвестная служба со статусом 12" same "$(grpc_reply "${H2}grpc-status: 12\r\n")" "gRPC 12"
+t "gRPC: HTTP 200 без статуса не считается успехом" same "$(grpc_reply "$H2")" "200 без grpc-status"
+t "gRPC: обычный сайт и HTTP/1.1 не проходят" same "$(grpc_reply 'HTTP/2 200\r\nContent-Type: text/html\r\n')|$(grpc_reply 'HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\ngrpc-status: 0')" "200 без gRPC|200 без gRPC"
+t "gRPC: сохраняем HTTP 403" same "$(grpc_reply 'HTTP/2 403\r\n')" 403
+t "gRPC: обрыв curl после заголовков" same "$(grpc_reply "${H2}grpc-status: 0\r\n" 28)" 000
+t "XHTTP: обрыв curl после 200" same "$(srv eval 'curl() { echo 200; return 28; }; xhttp_code vpn.example.com /p')" 000
+t "повторная проверка не наследует прошлый успех" same "$(srv eval 'log() { :; }; PUBLIC_OK=1; curl() { return 60; }; check_vless_public vpn.example.com /p page ws 2>/dev/null; echo "$PUBLIC_OK"')" 0
+tls_probes() {
+    CALLS=$T/calls srv eval 'curl() { echo "$*" >>"$CALLS"; echo 200; }
+        ws_code vpn.example.com /p; grpc_code vpn.example.com test; xhttp_code vpn.example.com /p
+        sub_get clash.yaml test' >/dev/null
+    [[ $(grep -c '^-q -s --noproxy \* ' "$T/calls") == 4 ]] &&
+        ! grep -Eq '(^| )(-[a-zA-Z]*k|--insecure)( |$)' "$T/calls"
+}
+t "проверки транспорта и подписки не отключают TLS и не читают .curlrc" tls_probes
+
 # Настоящая команда install-vless. Система подменена, файлы — в папке теста
 sed "s|^readonly ETC=.*|readonly ETC=$T/etc|" server.sh >"$T/server.sh"
 mkdir -p "$T/etc/client"
@@ -222,6 +250,25 @@ t "--rotate: новый ключ, прежних секретов нет ни у
 printf 'VLESS=1\nDOMAIN=vpn.example.com\nVLESS_UUID=%s\nWS_PATH=/old\nXRAY_PORT=10000\nSUB_TOKEN=token\n' $UUID >"$T/etc/state.env"
 install_vless
 t "обновление с 0.2.3: WebSocket, ключ, путь и порт прежние" same "$(now TRANSPORT VLESS_UUID WS_PATH XRAY_PORT SUB_TOKEN)" "ws $UUID /old 10000 token"
+rollback_tls() {
+    local rc=0
+    cp -a "$T/etc" "$T/before" || return 1
+    sed -e "s|^readonly BACKUPS=.*|readonly BACKUPS=$T/backups|" \
+        -e "s|^readonly LOG=.*|readonly LOG=$T/test.log|" "$T/server.sh" >"$T/rollback.sh"
+    # Отдельный процесс bash нужен для проверки BASHPID в tx_rollback.
+    bash -c '
+        source "$1/rollback.sh"
+        [[ $ETC == "$1/etc" && $BACKUPS == "$1/backups" && $LOG == "$1/test.log" ]] || exit 2
+        tx_begin vless
+        tx_save "$CLIENT/clash.yaml" "$XRAY_JSON" "$ETC/nginx.conf" "$ETC/new"
+        for f in "$STATE" "$CLIENT/clash.yaml" "$XRAY_JSON" "$ETC/nginx.conf" "$ETC/new"; do echo changed >"$f"; done
+        curl() { return 60; }
+        check_vless_local vpn.example.com /test page ws || die "TLS"
+    ' bash "$T" >"$T/rollback.out" 2>&1 || rc=$?
+    [[ $rc == 1 ]] && grep -q 'Откат выполнен' "$T/rollback.out" &&
+        diff -r "$T/before" "$T/etc" && cmp "$T/before/state.env" "$T"/backups/*/files"$T/etc/state.env"
+}
+t "ошибка TLS до фиксации: возврат состояния, конфигов и ключей, копия сохранена" rollback_tls
 
 echo "Сайт-заглушка"
 srv render_nginx_https vpn.example.com /p 10000 "" none >"$T/n-page"
@@ -543,6 +590,7 @@ refresh() { srv eval "$NET; $1; cf_refresh 2>/dev/null; st CF_IPS"; }
 t "ответы 1.1.1.1, dns.google и DNS зоны: без повторов, по порядку" same "$(srv eval "$NET; domain_ips vpn.example.com" | paste -sd ' ')" "104.16.0.1 104.16.0.2 104.16.0.3 192.0.2.10"
 t "адрес самого сервера в профиль не попадает" same "$(refresh :)" "104.16.0.1 104.16.0.2 104.16.0.3"
 t "DNS молчит: прежние адреса остаются" same "$(refresh 'curl() { return 7; }; dig() { return 9; }; ST[CF_IPS]="104.16.0.7 104.16.0.8"')" "104.16.0.7 104.16.0.8"
+t "первая установка без DNS: явно предупреждаем об общих адресах" grep -q 'только общие адреса' <<<"$(srv eval 'log() { :; }; domain_ips() { :; }; cf_refresh' 2>&1)"
 t "облако выключили: своих адресов у домена больше нет" same "$(refresh 'curl() { echo "{\"Answer\":[{\"data\":\"192.0.2.10\"}]}"; }; dig() { :; }; ST[CF_IPS]=104.16.0.7')" ""
 
 echo "Проверка адресов со стороны клиента (cf-probe)"
@@ -610,6 +658,13 @@ rewritten() { # чем: файл ожидаемое
 }
 t "профиль: только рабочие адреса, остальное прежнее, копия сохранена" rewritten write_sh c-both want-1
 t "профиль без mieru" rewritten write_sh c-vless want-0
+mixed_kept() {
+    sed '0,/client-fingerprint: chrome/s//client-fingerprint: safari/' "$T/c-grpc" >"$T/mixed"
+    cp "$T/mixed" "$T/p.yaml"; rm -f "$T/p.yaml.bak"
+    ALIVE=$MIX says 2 "различаются" probe --write-clash "$T/p.yaml" &&
+        cmp "$T/mixed" "$T/p.yaml" && [[ ! -e $T/p.yaml.bak && ! -s $T/asked ]]
+}
+t "разные отпечатки: нет запросов и перезаписи" mixed_kept
 for w in xhttp grpc; do way $w "cf_pool() { echo '104.21.32.1 104.16.0.1 104.16.0.4 104.16.0.3 172.67.160.1'; }; ST[CF_IPS]=; render_clash 1 1" >"$T/want-$w"; done
 t "профиль XHTTP: путь WebSocket не нужен" rewritten write_sh c-xhttp want-xhttp
 SITE=302 t "профиль gRPC, на домене переадресация" rewritten write_sh c-grpc want-grpc
@@ -647,6 +702,7 @@ EOF
     t "PowerShell: кандидаты" probe_list
     t "PowerShell: рабочие адреса по возрастанию задержки" same "$(ALIVE=$MIX probe "${WHO[@]}" | grep мс | tr -s ' ' | paste -sd ';')" "104.21.32.1 80 мс;104.16.0.1 120 мс;104.16.0.4 130 мс;104.16.0.3 250 мс;172.67.160.1 300 мс"
     t "PowerShell: профиль" rewritten write_sh c-both want-1
+    t "PowerShell: разные отпечатки не затираются" mixed_kept
     t "PowerShell: старый профиль" rewritten write_sh c-old want-old
     t "PowerShell: профиль XHTTP" rewritten write_sh c-xhttp want-xhttp
     SITE=302 t "PowerShell: профиль gRPC, на домене переадресация" rewritten write_sh c-grpc want-grpc
@@ -680,7 +736,7 @@ t "ссылка для Clash" same "$(sub sub_link)" "clash://install-config?url
 t "без VLESS подписки нет: понятная ошибка" refuse_srv "Сначала установите его" 'cmd_subscription'
 t "токен: 48 знаков 0-9a-f" srv is_token "$TOKEN"
 t "токен: чужое значение не принимается" not srv is_token "$TOKEN/../x"
-t "токен не виден в списке процессов" same "$(sub 'curl() { echo "$@"; }; sub_get clash.yaml "$(st SUB_TOKEN)" -m 5')" "-s -m 5 -K -"
+t "токен не виден в списке процессов" same "$(sub 'curl() { echo "$@"; }; sub_get clash.yaml "$(st SUB_TOKEN)" -m 5')" "-q -s --noproxy * -m 5 -K -"
 t "токен длинный и случайный" grep -q 'token=$(openssl rand -hex 24)' server.sh
 
 echo "Анимация и вид"

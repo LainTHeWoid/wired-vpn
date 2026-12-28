@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.4 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.5 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.4"
+readonly WV_VERSION="0.2.5"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -47,7 +47,7 @@ readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/
 readonly SITE_ROOT=/var/www/wired-site # сайт-заглушка: $SITE_ROOT/<домен>/index.html и остальные страницы
 # Сети Cloudflare, https://www.cloudflare.com/ips-v4
 readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
-# Общие адреса Cloudflare из разных сетей: любой домен с оранжевым облаком открывается через каждый из них.
+# Общие адреса Cloudflare из разных сетей. Доступность конкретного домена через них не гарантирована.
 # Удлинять список незачем: что закрыто у провайдера клиента, отсюда не видно. Это проверяет client/cf-probe
 readonly CF_KNOWN="104.21.29.85 172.67.148.165 188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
 readonly LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/wired-vpn-nginx.sh
@@ -1529,7 +1529,7 @@ EOF
 
 render_nginx_https() { # домен секрет порт адрес_переадресации чужие(none|reject|dummy) [токен подписки] [способ]. Нет адреса — свой сайт
     local other="return 302 $4;" folder="" rest="return 302 $4;" tr=${7:-ws} tls="listen 443 ssl;"
-    if [[ $tr == grpc ]]; then # Cloudflare говорит с сервером по gRPC только через HTTP/2
+    if [[ $tr == grpc || $tr == xhttp ]]; then # gRPC требует h2, у XHTTP в ссылке и в Mihomo задан alpn=h2
         # В старых nginx HTTP/2 включается сразу для всех сайтов порта 443. Им это не мешает: кто умеет только
         # HTTP/1.1, тот о нём и договорится
         if nginx_ge 1.25.1; then tls+=$'\n    http2 on;'; else tls="listen 443 ssl http2;"; fi
@@ -1680,27 +1680,43 @@ EOF
     ok "Сертификат получен, продлевается сам"
 }
 
+# Проверять сертификат по имени и при --resolve на loopback. Не брать прокси и настройки из .curlrc.
+probe_https() { curl -q -s --noproxy '*' "$@" 2>/dev/null; }
+
 ws_code() { # домен путь [--resolve ...] → код ответа на WebSocket-запрос
     local d=$1 p=$2
     shift 2
-    curl -sk --http1.1 -m 4 -o /dev/null -w '%{http_code}' "$@" -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-        -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==' "https://$d$p" 2>/dev/null || true
+    # После 101 curl ждёт данные до таймаута, код переключения уже известен.
+    probe_https --http1.1 -m 4 -o /dev/null -w '%{http_code}' "$@" -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+        -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: d2lyZWQtdnBuLWNoZWNrIQ==' "https://$d$p" || true
 }
 
 xhttp_code() { # домен путь [параметры curl...] → пустой кусок в новую сессию. Добавку x_padding требует Xray
-    local d=$1 p=$2
+    local d=$1 p=$2 c
     shift 2
-    curl -sk -m 8 -o /dev/null -w '%{http_code}' "$@" -H "Referer: https://$d/?x_padding=$(printf 'X%.0s' {1..200})" \
-        --data-binary '' "https://$d$p/$(</proc/sys/kernel/random/uuid)/0" 2>/dev/null || true
+    c=$(probe_https -m 8 -o /dev/null -w '%{http_code}' "$@" -H "Referer: https://$d/?x_padding=$(printf 'X%.0s' {1..200})" \
+        --data-binary '' "https://$d$p/$(</proc/sys/kernel/random/uuid)/0") || c=000
+    echo "$c"
 }
 
 grpc_code() { # домен имя_службы [параметры curl...] → код. На чужое имя gRPC отвечает кодом 200 и статусом 12
-    local d=$1 s=$2
+    local d=$1 s=$2 h
     shift 2
-    curl -sk --http2 -m 8 -o /dev/null -D - "$@" -H 'Content-Type: application/grpc' -H 'TE: trailers' \
-        --data-binary '' "https://$d/$s/Tun" 2>/dev/null | tr -d '\r' |
-        awk 'NR == 1 { c = $2 } tolower($1) == "grpc-status:" { s = $2 }
-            END { if (c == 200 && s != "" && s != "0") c = "gRPC " s; print (c == "" ? "000" : c) }' || true
+    h=$(probe_https --http2 -m 8 -o /dev/null -D - "$@" -H 'Content-Type: application/grpc' -H 'TE: trailers' \
+        --data-binary '' "https://$d/$s/Tun") || { echo 000; return; }
+    # Учитываем последний ответ после 1xx и статус в заголовках или трейлерах.
+    tr -d '\r' <<<"$h" | awk '
+        /^HTTP\// { proto = $1; c = $2; mime = s = ""; next }
+        tolower($1) == "content-type:" { mime = tolower($2) }
+        tolower($1) == "grpc-status:" { s = $2 }
+        END {
+            if (c != 200) print (c == "" ? "000" : c)
+            else if (proto != "HTTP/2" || mime !~ /^application\/grpc([+;]|$)/) print "200 без gRPC"
+            else if (s == "") print "200 без grpc-status"
+            else if (s !~ /^[0-9]+$/) print "неверный grpc-status"
+            else if (s != "0") print "gRPC " s
+            else print "200"
+        }'
 }
 
 vless_code() { "$1_code" "${@:2}"; }                           # способ домен секрет [параметры curl...]
@@ -1712,33 +1728,37 @@ check_vless_local() { # домен секрет page|redirect способ
     local r=(--resolve "$1:443:127.0.0.1") c want name ok_code
     name=$(tr_name "$4") ok_code=$(vless_want "$4")
     want=$(site_code "$3")
-    c=$(curl -sk -m 8 -o /dev/null -w '%{http_code}' "${r[@]}" "https://$1/" 2>/dev/null || true)
+    c=$(probe_https -m 8 -o /dev/null -w '%{http_code}' "${r[@]}" "https://$1/") || c=000
     [[ $c == "$want" ]] || { bad "Заглушка отвечает «$c», а должна $want$([[ $3 == redirect ]] || echo ". Файлы сайта: $SITE_ROOT/$1")"; return 1; }
     c=$(vless_code "$4" "$1" "$2" "${r[@]}")
     [[ $c == "$ok_code" ]] || { bad "$name отвечает «$c», а должен $ok_code"; return 1; }
-    ok "nginx и Xray отвечают правильно (заглушка $want, $name $ok_code)"
+    ok "Локальные проверки nginx и Xray прошли (заглушка $want, $name $ok_code)"
 }
 
 check_vless_public() { # домен секрет page|redirect способ — подсказки, не ошибка
     local h code c want name hint
     want=$(site_code "$3") name=$(tr_name "$4")
-    h=$(curl -s -m 15 -o /dev/null -D - "https://$1/" 2>/dev/null | tr -d '\r' || true)
-    code=$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' <<<"$h")
-    if [[ -z $code ]]; then warn "https://$1 пока не открывается. Проверьте A-запись в Cloudflare (обновление DNS — до нескольких минут)."; return 0; fi
+    PUBLIC_OK=0
+    h=$(probe_https -m 15 -o /dev/null -D - "https://$1/" | tr -d '\r') || h=""
+    code=$(awk '/^HTTP\// { c = $2 } END { print c }' <<<"$h")
+    if [[ -z $code ]]; then warn "https://$1 пока не открывается. Проверьте DNS, доступность сети и сертификат."; return 0; fi
     if ! grep -qi '^cf-ray:' <<<"$h"; then warn "Домен отвечает мимо Cloudflare. Включите оранжевое облако (Proxied) у A-записи."; return 0; fi
     case $code in
-        "$want") PUBLIC_OK=1 ;;
+        "$want") ;;
         521 | 522 | 523) warn "Cloudflare не достучался до сервера (ошибка $code): откройте порт 443, проверьте IP в A-записи."; return 0 ;;
         525 | 526) warn "Cloudflare не принял сертификат сервера (ошибка $code). Режим SSL должен быть Full (strict)."; return 0 ;;
         *) warn "Через Cloudflare пришёл ответ $code, а ожидался $want."; return 0 ;;
     esac
     c=$(vless_code "$4" "$1" "$2")
-    if [[ $c == "$(vless_want "$4")" ]]; then ok "Через Cloudflare всё работает (заглушка и $name)"; return 0; fi
-    PUBLIC_OK=0
+    if [[ $c == "$(vless_want "$4")" ]]; then
+        PUBLIC_OK=1
+        ok "С сервера через Cloudflare отвечают заглушка и $name. Передача данных VLESS с клиента не проверялась."
+        return 0
+    fi
     case $4 in
-        grpc) hint="Включите Network → gRPC в Cloudflare." ;;
-        xhttp) hint="Отключите для домена Bot Fight Mode и режим Under Attack в Cloudflare." ;;
-        *) hint="Включите Network → WebSockets в Cloudflare." ;;
+        grpc) hint="Проверьте Network → gRPC, HTTP/2 на сервере и имя службы." ;;
+        xhttp) hint="Проверьте путь XHTTP и события защиты Cloudflare." ;;
+        *) hint="Проверьте путь и Network → WebSockets в Cloudflare." ;;
     esac
     warn "Сайт через Cloudflare открывается, а $name — нет (код $c). $hint"
 }
@@ -2185,14 +2205,18 @@ cf_refresh() {
     mapfile -t all < <(domain_ips "$d")
     for ip in "${all[@]}"; do if is_cf_ip "$ip"; then got+="${got:+ }$ip"; fi; done
     if ((${#all[@]} == 0)); then
-        warn "DNS не ответил: адреса домена в профиле Clash остались прежними"
+        if [[ -n $(st CF_IPS) ]]; then
+            warn "DNS не вернул IPv4. В профиле Clash остались прежние адреса домена."
+        else
+            warn "DNS не вернул IPv4. В vless-cf-* только общие адреса Cloudflare. Проверьте узел по имени домена из сети клиента."
+        fi
         return 0
     fi
     ST[CF_IPS]=$got
     if [[ -n $got ]]; then
         got=$(cf_pool)
         ok "Адреса Cloudflare в профиле Clash: ${got// /, }"
-    else warn "Облако у $d серое: VLESS идёт к серверу напрямую, его IP виден провайдеру. Включите оранжевое облако в Cloudflare, профиль Clash менять не нужно"; fi
+    else warn "Среди IPv4 домена $d нет адресов Cloudflare. Проверьте DNS и режим Proxied. При прямом подключении виден IP сервера."; fi
 }
 
 # Адреса для профиля Clash без повторов: свои у домена (до шести), потом общие. Это только кандидаты,
@@ -2412,11 +2436,11 @@ sub_get() { # файл токен [параметры curl...] — адрес и
     local u
     u=$(sub_url "$1" "$2")
     shift 2
-    curl -s "$@" -K - <<<"url = \"$u\"" 2>/dev/null || true
+    probe_https "$@" -K - <<<"url = \"$u\"" || true
 }
 
 check_sub_local() {
-    local r=(-k -m 8 --resolve "$(st DOMAIN):443:127.0.0.1") f i good
+    local r=(-m 8 --resolve "$(st DOMAIN):443:127.0.0.1") f i good
     for f in clash.yaml vless.txt; do
         good=0
         for ((i = 0; i < 10; i++)); do # nginx перечитывает настройки не мгновенно
@@ -2605,7 +2629,7 @@ cmd_subscription() { # создать или обновить подписку, 
     rm -f "$ETC/nginx.tmp"
     check_sub_local || die "проверка подписки на сервере не прошла"
     if [[ -n $old && $old != "$token" ]]; then
-        [[ $(sub_get clash.yaml "$old" -k -m 8 --resolve "$(st DOMAIN):443:127.0.0.1" -o /dev/null -w '%{http_code}') != 200 ]] || die "старый адрес всё ещё открывается"
+        [[ $(sub_get clash.yaml "$old" -m 8 --resolve "$(st DOMAIN):443:127.0.0.1" -o /dev/null -w '%{http_code}') != 200 ]] || die "старый адрес всё ещё открывается"
         ok "Старый адрес больше не работает"
     fi
     state_save
