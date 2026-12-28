@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.6 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.7 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.6"
+readonly WV_VERSION="0.2.7"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -174,21 +174,40 @@ celebrate() {
 
 # Шапка меню в духе fastfetch: слева знак, справа то, что сейчас на сервере
 banner() {
-    local i os n
-    local -a mark=('o             o' ' \     o     /' '  \   / \   /' '   \ /   \ /' '    o     o') info=() swatch=(68 25 117 223 255 131 211 71)
+    local i os n ink clients="0 из 2" vless="не установлен" subs="выключены"
+    local -a mark=('▄▄             ▄▄'
+                   ' ██           ██ '
+                   ' ▀██    ▄    ██▀ '
+                   '  ▀██  ███  ██▀  '
+                   '   ▀███▀ ▀███▀   '
+                   '    ▀▀     ▀▀    ')
+    local -a info=() blue=(159 117 81 39 33 32) swatch=(236 242 249 255 25 32 39 81)
     os=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\).*/\1/p' /etc/os-release 2>/dev/null || true)
+    if [[ $(st VLESS) == 1 ]]; then
+        vless="$(tr_name "$(transport)") · $(st DOMAIN)"
+        clients="1 из 2"
+        [[ -z $(st GUEST_UUID) ]] || clients="2 из 2"
+        case "$(st SUB_TOKEN):$(st GUEST_TOKEN)" in
+            :) ;;
+            :*) subs="второй пользователь" ;;
+            *:) subs="владелец" ;;
+            *) subs="оба пользователя" ;;
+        esac
+    fi
     info=("$C_B$C_A${USER:-root}$C_0@$C_B$C_A${HOSTNAME%%.*}$C_0" "WIRED VPN|$WV_VERSION" "Система|$os"
-        "VLESS|$([[ $(st VLESS) == 1 ]] && st DOMAIN || echo "не установлен")"
+        "VLESS|$vless" "Клиенты|$clients"
         "mieru|$([[ $(st MIERU) == 1 ]] && echo "порт $(st MIERU_PORT), $(variant_name "$(st MIERU_EXIT)")" || echo "не установлен")"
-        "Подписка|$([[ -n $(st SUB_TOKEN) ]] && echo "включена" || echo "выключена")")
+        "Подписки|$subs")
     say ""
     for i in "${!info[@]}"; do
-        n="${mark[i]:-}               "
-        printf '  %s%s%s   ' "$C_A" "${n:0:15}" "$C_0" >&2
+        ink=$C_A
+        if ((COLORS >= 256 && i < ${#blue[@]})); then printf -v ink '\e[38;5;%dm' "${blue[i]}"; fi
+        n="${mark[i]:-}                 "
+        printf '  %s%s%s   ' "$ink" "${n:0:17}" "$C_0" >&2
         if [[ ${info[i]} == *"|"* ]]; then fact "${info[i]%%|*}" "${info[i]#*|}"; else printf ' %s\n' "${info[i]}" >&2; fi
     done
     if ((COLORS >= 256)); then
-        printf '%21s' "" >&2
+        printf '%23s' "" >&2
         for i in "${swatch[@]}"; do printf '\e[38;5;%dm███' "$i" >&2; done
         printf '%s\n' "$C_0" >&2
     fi
@@ -3163,8 +3182,10 @@ cmd_menu() {
     while :; do
         state_load
         banner
+        title "Установка"
         item 1 "VLESS через Cloudflare: установить или изменить"
         item 2 "mieru: установить или изменить (обычная, с WARP, с двумя IP)"
+        title "Управление"
         item 3 "Показать ссылки и файлы владельца"
         item 4 "Проверить, всё ли работает"
         item 5 "Удалить"
@@ -3221,6 +3242,7 @@ wired-vpn guest show             показать только его ссылк
 wired-vpn guest rotate           заменить его ключ и адрес подписки
 wired-vpn guest remove           отключить его доступ
 wired-vpn status                проверка
+wired-vpn preview                показать финальную анимацию в терминале
 wired-vpn uninstall [vless|mieru|all] [--purge]
 
 Общие параметры:
@@ -3287,6 +3309,7 @@ main() {
         ((${#ARGS[@]} == 2 && !O_ROTATE)) || die "Выберите guest add, show, rotate или remove"
     fi
     case $cmd in help | --help | -h) cmd_help; return 0 ;; version) echo "$WV_VERSION"; return 0 ;; esac
+    if [[ $cmd == preview ]]; then open_tty; celebrate; return 0; fi
     need_root
     trap 'on_err $? $LINENO' ERR
     trap on_signal INT TERM HUP

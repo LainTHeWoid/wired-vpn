@@ -1,4 +1,4 @@
-# WIRED VPN 0.2.6
+# WIRED VPN 0.2.7
 
 [![tests](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml/badge.svg)](https://github.com/LainTHeWoid/wired-vpn/actions/workflows/tests.yml)
 
@@ -18,7 +18,7 @@
 1. Запустите установщик на сервере от root
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.6/install.sh -o /root/wired-install.sh && sh /root/wired-install.sh
+   curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.7/install.sh -o /root/wired-install.sh && sh /root/wired-install.sh
    ```
 
 2. Выберите **1 → VLESS**, введите домен и оставьте **WebSocket**. Для обычной установки остальные значения можно принять клавишей Enter.
@@ -40,7 +40,7 @@
 Под обычным пользователем с sudo
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.6/install.sh -o /tmp/wired-install.sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.7/install.sh -o /tmp/wired-install.sh
 sudo sh /tmp/wired-install.sh
 ```
 
@@ -218,7 +218,7 @@ sudo sh install.sh install-vless --domain vpn.example.com --yes
 ```yaml
 #cloud-config
 runcmd:
-  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.6/install.sh && sh /root/wired-install.sh install-mieru --yes
+  - curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.7/install.sh && sh /root/wired-install.sh install-mieru --yes
 ```
 
 **Скрипт в панели** (Startup script, запускается от root):
@@ -226,7 +226,7 @@ runcmd:
 ```sh
 #!/bin/sh
 set -e
-curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.6/install.sh
+curl -fsSL --retry 5 -o /root/wired-install.sh https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.7/install.sh
 sh /root/wired-install.sh install-mieru --yes
 ```
 
@@ -282,7 +282,7 @@ wired-vpn uninstall
 
 ## Что нужно знать
 
-- Короткую анимацию после установки можно пропустить любой клавишей. Переменная `NO_COLOR=1` отключает цветной вывод.
+- Короткую анимацию после установки можно пропустить любой клавишей. Посмотреть её отдельно можно командой `wired-vpn preview` или `bash server.sh preview` из папки проекта. Переменная `NO_COLOR=1` отключает цветной вывод.
 - Клиентам закрыт адрес `169.254.169.254`, по которому провайдер отдаёт данные сервера. Запрет ставит ядро, отдельно для Xray, mita и WARP. Сам сервер этот адрес видит, как раньше. Если ядро так не умеет (бывает на старых VPS с контейнерами), `wired-vpn status` предупредит.
 - Cloudflare видит, к какому домену вы подключаетесь, и расшифровывает внешний TLS. У самого VLESS шифрования нет, поэтому обычный HTTP внутри туннеля Cloudflare тоже может прочитать. HTTPS-сайты защищены своим шифрованием.
 - Если подключение не работает, начните с `wired-vpn status` на сервере. Для поиска причины обрывов есть [отдельная инструкция по диагностике](docs/vless-lab.md).

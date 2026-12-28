@@ -1,5 +1,5 @@
 #!/bin/sh
-# WIRED VPN 0.2.6 — какие адреса Cloudflare открываются из вашей сети (Linux, macOS; для Windows — cf-probe.ps1)
+# WIRED VPN 0.2.7 — какие адреса Cloudflare открываются из вашей сети (Linux, macOS; для Windows — cf-probe.ps1)
 #
 #   sh cf-probe.sh --domain notes.example.com --path /секретный-путь
 #   sh cf-probe.sh --write-clash clash.yaml       домен и путь возьмёт из профиля

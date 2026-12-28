@@ -835,6 +835,8 @@ frames() { srv art_frames success.txt 22; }
 t "кадров столько, сколько в файле" same "$(frames | tr -cd '\001' | wc -c)" 5
 t "анимация чёрно-белая: кадры без цвета" not grep -q $'\e\[[0-9;]*m' <<<"$(frames)"
 t "без экрана анимации нет" same "$(srv eval 'HAS_TTY=1; celebrate' 2>&1)" ""
+t "в шапке видны способ и число клиентов" same "$(srv eval 'ST[VLESS]=1 ST[GUEST_UUID]=test; banner' 2>&1 | grep -cE 'WebSocket · vpn.example.com|2 из 2')" 2
+t "шапка показывает, чья подписка включена" same "$(srv eval 'ST[VLESS]=1 ST[GUEST_UUID]=test ST[GUEST_TOKEN]=test; banner' 2>&1 | grep -cE 'Подписки +второй пользователь')" 1
 t "без экрана вывод без управляющих знаков" not grep -q $'\e' <<<"$(srv eval 'log() { :; }; step a; ok b; warn c; bad d; err e; title f; note g; banner; run true' 2>&1)"
 
 echo "Метаданные провайдера"
