@@ -1,0 +1,38 @@
+# Пример с вымышленными данными. Установщик сам заполняет домен, UUID и путь.
+# Для подключения импортируйте свой clash.yaml из пункта 6 меню wired-vpn.
+mixed-port: 17893
+allow-lan: false
+mode: rule
+ipv6: false
+log-level: info
+tun:
+  enable: false
+
+proxies:
+  - name: WIRED WS
+    type: vless
+    server: vpn.example.com
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    network: ws
+    tls: true
+    udp: true
+    servername: vpn.example.com
+    skip-cert-verify: false
+    ws-opts:
+      path: /ws-example
+      headers:
+        Host: vpn.example.com
+
+proxy-groups:
+  - name: WIRED
+    type: select
+    proxies: [WIRED WS]
+
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - MATCH,WIRED

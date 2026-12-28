@@ -23,6 +23,7 @@ cleanup() {
 trap 'cleanup; rm -rf -- "$tmp"' EXIT
 export SSL_CERT_FILE="$tmp/fullchain.pem" CURL_CA_BUNDLE="$tmp/fullchain.pem"
 domain=vpn.example.com
+if [[ ${1:-} == --edge ]]; then domain=other.example.net; fi
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$domain" \
     -addext "subjectAltName=DNS:$domain,IP:192.0.2.10" -keyout "$tmp/privkey.pem" -out "$SSL_CERT_FILE" 2>/dev/null
 origin=443
@@ -75,8 +76,8 @@ EOF
 
 head -c 32768 /dev/urandom >"$tmp/small"
 head -c 1048576 /dev/urandom >"$tmp/large"
-ST[DOMAIN]=$domain ST[VLESS_UUID]=11111111-2222-4333-8444-555555555555
-ST[WS_PATH]=/ws-test ST[GRPC_SERVICE]=testservice ST[XHTTP_PATH]=/xhttp-test
+ST[DOMAIN]=$domain ST[VLESS_UUID]=$(</proc/sys/kernel/random/uuid)
+ST[WS_PATH]=$(tr_new ws) ST[GRPC_SERVICE]=testservice ST[XHTTP_PATH]=/xhttp-test
 if [[ -n ${WIRED_GEO_DIR:-} ]]; then
     # Полные профили с правилами GEOSITE и GEOIP. В стенде нет внешней сети для скачивания баз.
     mkdir "$tmp/full"
@@ -94,15 +95,33 @@ if [[ -n ${WIRED_GEO_DIR:-} ]]; then
         full_profile 1 0 "$tr"
         full_profile 1 1 "$tr+mieru"
     done
+    ST[TRANSPORT]=ws ST[WS_PROFILE]=simple
+    full_profile 1 0 ws-simple
+    full_profile 1 1 ws-simple+mieru
+    unset 'ST[WS_PROFILE]'
 fi
-for tr in xhttp ws grpc; do
-    ST[TRANSPORT]=$tr
-    secret=$(tr_secret "$tr")
+start_test_xray() {
     render_xray 10000 "${ST[VLESS_UUID]}" "$secret" "" "$tr" "$domain" >"$tmp/xray.json"
     xray run -test -c "$tmp/xray.json" >"$tmp/test.log"
     # Freedom по умолчанию блокирует TEST-NET. Только для изолированной копии разрешаем тестовый HTTPS.
     jq '.outbounds[0].settings.finalRules = [{action:"allow", network:"tcp", ip:["192.0.2.10/32"], port:8443}]' \
         "$tmp/xray.json" >"$tmp/isolated.json"
+    xray run -c "$tmp/isolated.json" >"$tmp/xray.log" 2>&1 &
+    workers[0]=$!
+    wait_port t 10000 5 || { cat "$tmp/xray.log"; exit 1; }
+}
+
+for tr in xhttp ws grpc; do
+    ST[TRANSPORT]=$tr
+    secret=$(tr_secret "$tr")
+    if [[ $tr == ws ]]; then
+        ST[GUEST_UUID]=$(</proc/sys/kernel/random/uuid)
+        ST[GUEST_TOKEN]=$(openssl rand -hex 24)
+        guest_dir="$tmp/sub/${ST[GUEST_TOKEN]}"
+        mkdir -p "$guest_dir"
+        render_guest clash.yaml >"$guest_dir/clash.yaml"
+        render_guest vless.txt >"$guest_dir/vless.txt"
+    fi
     {
         cat <<EOF
 daemon off;
@@ -122,32 +141,69 @@ http {
     }
 EOF
         render_nginx_https "$domain" "$secret" 10000 https://example.com/ none '' "$tr" |
-            sed "s|/etc/letsencrypt/live/$domain/|$tmp/|g; s|listen 443 ssl|listen $origin ssl|"
+            sed "s|/etc/letsencrypt/live/$domain/|$tmp/|g; s|listen 443 ssl|listen $origin ssl|; s|$SUB_ROOT/|$tmp/sub/|g"
         if [[ $origin != 443 ]]; then render_edge "$tr"; fi
         echo '}'
     } >"$tmp/nginx.conf"
     nginx -t -q -e stderr -p "$tmp" -c "$tmp/nginx.conf"
-    xray run -c "$tmp/isolated.json" >"$tmp/xray.log" 2>&1 &
-    workers+=("$!")
+    start_test_xray
     nginx -e stderr -p "$tmp" -c "$tmp/nginx.conf" &
     workers+=("$!")
     wait_port t 10000 5 && wait_port t 443 5 || exit 1
     check_vless_local "$domain" "$secret" redirect "$tr"
     render_clash 1 0 >"$tmp/clash.yaml"
     python3 client/vless_lab.py "$tmp/clash.yaml" --ip 192.0.2.9 --out "$tmp/$tr"
-    for config in "$tmp/$tr"/*.yaml; do
+    if [[ $tr == ws ]]; then
+        # Отдельно передаём данные с полным профилем новой установки, включая правила и группу WIRED.
+        ST[WS_PROFILE]=simple
+        render_clash 1 0 >"$tmp/ws/installed.yaml"
+        unset 'ST[WS_PROFILE]'
+        for file in clash.yaml vless.txt; do
+            sub_get "$file" "${ST[GUEST_TOKEN]}" --resolve "$domain:443:127.0.0.1" -m 5 >"$tmp/guest-$file"
+            cmp "$tmp/guest-$file" "$guest_dir/$file"
+        done
+        cp "$tmp/guest-clash.yaml" "$tmp/ws/guest.yaml"
+    fi
+    configs=("$tmp/$tr"/*.yaml)
+    if [[ $tr == ws ]]; then
+        cp "$tmp/ws/guest.yaml" "$tmp/revoked.yaml"
+        configs+=("$tmp/revoked.yaml" "$tmp/ws/installed.yaml")
+    fi
+    for config in "${configs[@]}"; do
+        proxy_port=17893
+        if [[ $config == "$tmp/revoked.yaml" ]]; then
+            # Оставляем маршрут и TLS прежними. Из списка Xray удаляем только второй ключ.
+            # Отвергнутое соединение оставляет порт SOCKS в TIME_WAIT. Для этой пробы выделяем свой.
+            proxy_port=17894
+            kill "${workers[0]}"
+            wait "${workers[0]}" || true
+            unset 'ST[GUEST_UUID]' 'ST[GUEST_TOKEN]'
+            start_test_xray
+        fi
         # Эмулировать локальный ответ DNS только в тестовом экземпляре Mihomo.
-        jq '.hosts = {"vpn.example.com": "192.0.2.9"}' "$config" >"$tmp/test.yaml"
+        python3 -c 'import sys, yaml
+cfg = yaml.safe_load(sys.stdin)
+cfg["hosts"] = {sys.argv[1]: "192.0.2.9"}
+assert cfg["mixed-port"] == 17893
+cfg["mixed-port"] = int(sys.argv[2])
+yaml.safe_dump(cfg, sys.stdout)' "$domain" "$proxy_port" <"$config" >"$tmp/test.yaml"
         mihomo -t -d "$tmp" -f "$tmp/test.yaml" >"$tmp/test.log"
         mihomo -d "$tmp" -f "$tmp/test.yaml" >"$tmp/core.log" 2>&1 &
         core=$!
         workers+=("$core")
-        wait_port t 17893 5 || { cat "$tmp/core.log"; exit 1; }
-        for file in small large small; do
-            curl -q --proxy socks5h://127.0.0.1:17893 --noproxy unused.invalid -fsS -m 15 \
-                "https://192.0.2.10:8443/$file" | cmp "$tmp/$file" - ||
-                { cat "$tmp/core.log" "$tmp/xray.log"; exit 1; }
-        done
+        wait_port t "$proxy_port" 5 || { cat "$tmp/core.log"; exit 1; }
+        if [[ $config == "$tmp/revoked.yaml" ]]; then
+            if curl -q --proxy "socks5h://127.0.0.1:$proxy_port" --noproxy unused.invalid -fs -m 5 \
+                https://192.0.2.10:8443/small -o /dev/null; then
+                echo "Отозванный ключ принят" >&2; exit 1
+            fi
+        else
+            for file in small large small; do
+                curl -q --proxy "socks5h://127.0.0.1:$proxy_port" --noproxy unused.invalid -fsS -m 15 \
+                    "https://192.0.2.10:8443/$file" | cmp "$tmp/$file" - ||
+                    { cat "$tmp/core.log" "$tmp/xray.log"; exit 1; }
+            done
+        fi
         echo "ok ${config##*/}"
         kill "$core"
         wait "$core" || true

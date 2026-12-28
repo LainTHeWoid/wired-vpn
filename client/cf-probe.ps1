@@ -1,4 +1,4 @@
-﻿# WIRED VPN 0.2.5 — какие адреса Cloudflare открываются из вашей сети (Windows; для Linux и macOS — cf-probe.sh)
+﻿# WIRED VPN 0.2.6 — какие адреса Cloudflare открываются из вашей сети (Windows; для Linux и macOS — cf-probe.sh)
 #
 #   powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --domain notes.example.com --path /секретный-путь
 #   powershell -ExecutionPolicy Bypass -File cf-probe.ps1 --write-clash clash.yaml       домен и путь возьмёт из профиля

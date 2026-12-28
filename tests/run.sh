@@ -35,7 +35,7 @@ for f in install.sh uninstall.sh client/cf-probe.sh; do t "$f" $SH -n $f; done
 t "нет Windows-переносов строк" not grep -l $'\r' "${SCRIPTS[@]}" $PS1 tests/run.sh success.txt
 t "SHA256SUMS совпадает (иначе: bash tests/run.sh sums)" sha256sum -c --quiet SHA256SUMS
 t "в SHA256SUMS есть все скачиваемые файлы" same "$(sed 's/.* [ *]//' SHA256SUMS | LC_ALL=C sort | tr '\n' ' ')" "$PS1 client/cf-probe.sh install.sh server.sh success.txt uninstall.sh "
-if command -v shellcheck >/dev/null; then t "shellcheck" shellcheck -x "${SCRIPTS[@]}" tests/run.sh; else no "shellcheck не установлен — пропуск"; fi
+if command -v shellcheck >/dev/null; then t "shellcheck" shellcheck -x "${SCRIPTS[@]}" tests/run.sh tests/guest.sh; else no "shellcheck не установлен — пропуск"; fi
 
 echo "Адрес проекта и справка"
 address() {
@@ -51,7 +51,7 @@ readme_flags() {
     local f bad=0
     while IFS= read -r f; do
         grep -qE -- "^ +(--[a-z-]+ \| )*$f( |\))" server.sh || { echo "server.sh не знает $f"; bad=1; }
-    done < <(grep -oE -- '--(yes|purge|rotate|exit|domain|cert|email|port|server|entry|accept|replace|site|decoy|transport)[a-z0-9-]*' README.md | sort -u)
+    done < <(grep -oE -- '--(yes|purge|rotate|exit|domain|cert|email|port|server|entry|accept|replace|site|decoy|transport|ws-profile)[a-z0-9-]*' README.md | sort -u)
     return $bad
 }
 t "все параметры из README есть в server.sh" readme_flags
@@ -59,9 +59,9 @@ probe_flags() {
     local f file
     while IFS= read -r f; do
         for file in client/cf-probe.sh $PS1; do grep -qE -- "^  $f " "$file" || { echo "$file не знает $f"; return 1; }; done
-    done < <(grep -oE 'cf-probe\.(sh|ps1) --[a-z-]+|--(domain|path) [^ `]+ --path' README.md | grep -oE -- '--[a-z-]+' | sort -u)
+    done < <(grep -hoE 'cf-probe\.(sh|ps1) --[a-z-]+|--(domain|path) [^ `]+ --path' README.md docs/vless-lab.md | grep -oE -- '--[a-z-]+' | sort -u)
 }
-t "параметры cf-probe из README есть в обоих скриптах" probe_flags
+t "параметры cf-probe из документации есть в обоих скриптах" probe_flags
 
 echo "Секреты"
 FILES=()
@@ -197,16 +197,20 @@ tls_probes() {
 }
 t "проверки транспорта и подписки не отключают TLS и не читают .curlrc" tls_probes
 
-# Настоящая команда install-vless. Система подменена, файлы — в папке теста
-sed "s|^readonly ETC=.*|readonly ETC=$T/etc|" server.sh >"$T/server.sh"
-mkdir -p "$T/etc/client"
+# Настоящая команда install-vless. Для каждой установки своя папка состояния и подписки.
+prepare_vless_test() {
+    mkdir -p "$T/etc/client" || return 1
+    sed -e "s|^readonly ETC=.*|readonly ETC=$T/etc|" -e "s|^readonly SUB_ROOT=.*|readonly SUB_ROOT=$T/sub-files|" server.sh >"$T/server.sh"
+}
+prepare_vless_test
 # shellcheck disable=SC1090,SC1091,SC2317,SC2329
 install_vless() (
     source "$T/server.sh"
     trap - ERR
     exec 3</dev/null
     for f in log preflight preflight_nginx ensure_dirs tx_begin tx_save tx_undo tx_commit apt_install fw_allow setup_cert site_create sub_sync \
-        nginx_others cf_refresh persist_self check_vless_public celebrate fw_note show_after_install; do eval "$f() { :; }"; done
+        nginx_others persist_self check_vless_public celebrate fw_note show_after_install; do eval "$f() { :; }"; done
+    cf_refresh() { touch "$T/refreshed"; }
     cert_ok() { :; }
     nginx_version() { echo "${NGINX_IS:-1.24.0}"; }
     port_owner() { [[ " $BUSY " != *" $2 "* ]] || echo python3; }
@@ -232,6 +236,71 @@ all_agree() { # способ порт секрет: Xray, nginx, проверк�
 }
 command -v python3 >/dev/null || all_agree() { :; }
 t "WebSocket: всё настроено одинаково" all_agree ws 10000 "$WS"
+t "новый WebSocket: один домен, без подбора IP" same "$(now WS_PROFILE) $(grep -c '^    type: vless' "$T/etc/client/clash.yaml") $(test -f "$T/refreshed" && echo refresh || echo domain)" "simple 1 domain"
+t "новый WebSocket: ссылка без заданного отпечатка" same "$WSLINK" \
+    "vless://$KEY@vpn.example.com:443?encryption=none&security=tls&sni=vpn.example.com&alpn=http%2F1.1&type=ws&host=vpn.example.com&path=%2F${WS#/}#wired-vless"
+cp "$T/etc/client/clash.yaml" "$T/first.yaml"
+second_ws_install() {
+    local first=$T id path
+    local T=$first/second
+    prepare_vless_test || return 1
+    install_vless --domain other.example.net || return 1
+    id=$(now VLESS_UUID) path=$(now WS_PATH)
+    [[ $(now TRANSPORT) == ws && -n $id && $id != "$KEY" && -n $path && $path != "$WS" ]] || return 1
+    # Меняются только домен, учётные данные и путь. Сравниваем и профиль, и ссылку.
+    sed -e 's/vpn\.example\.com/other.example.net/g' -e "s/$KEY/$id/g" -e "s|$WS|$path|g" \
+        "$first/first.yaml" | cmp - "$T/etc/client/clash.yaml" || return 1
+    sed -e 's/vpn\.example\.com/other.example.net/g' -e "s/$KEY/$id/g" -e "s/${WS#/}/${path#/}/g" \
+        "$first/etc/client/vless.txt" | cmp - "$T/etc/client/vless.txt" || return 1
+    grep -qF "$id" "$T/etc/xray.json" && grep -qF "$path" "$T/etc/nginx.conf"
+}
+t "другой VPS: тот же профиль WS со своим доменом, UUID и путём" second_ws_install
+if python3 -B -c 'import yaml' 2>/dev/null; then
+    t "готовый профиль совпадает с примером WS после подстановки ключа и пути" python3 -B - "$T/first.yaml" "$KEY" "$WS" <<'PY'
+import sys, yaml
+path, uuid, ws = sys.argv[1:]
+with open(path) as config:
+    actual = yaml.safe_load(config)
+with open("docs/clash-ws.example.yaml", encoding="utf-8") as example:
+    expected = yaml.safe_load(example)
+node, = expected["proxies"]
+node["uuid"] = uuid
+node["ws-opts"]["path"] = ws
+assert actual == expected
+assert node["server"] == node["servername"] == node["ws-opts"]["headers"]["Host"] == "vpn.example.com"
+assert node["network"] == "ws" and node["tls"] is True and node["skip-cert-verify"] is False
+assert "client-fingerprint" not in node and "dns" not in actual
+assert actual["allow-lan"] is False and actual["tun"]["enable"] is False
+assert actual["rules"][-1] == "MATCH,WIRED"
+PY
+fi
+# Проверяем настоящую синхронизацию в каталоге теста. Для install пропускаем смену владельца.
+# shellcheck disable=SC1090,SC1091,SC2317,SC2329
+simple_subscription() (
+    source "$T/server.sh"
+    [[ $SUB_ROOT == "$T/sub-files" && $CLIENT == "$T/etc/client" ]] || exit 1
+    tx_save() { :; }
+    tx_undo() { :; }
+    nginx_group() { echo test; }
+    install() {
+        local args=()
+        while (($#)); do
+            case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
+        done
+        command install "${args[@]}"
+    }
+    cf_refresh() { exit 1; }
+    state_load
+    ST[SUB_TOKEN]=$(printf '%048d' 1)
+    write_client_files
+    cmp "$T/first.yaml" "$SUB_ROOT/${ST[SUB_TOKEN]}/clash.yaml" || exit 1
+    same "$(cat "$SUB_ROOT/${ST[SUB_TOKEN]}/vless.txt")" "$WSLINK"
+)
+t "подписка после загрузки состояния возвращает тот же профиль и ссылку" simple_subscription
+t "второй клиент: отдельные ключи и подписки, повтор, откат, смена и отзыв" bash tests/guest.sh
+t "неизвестный профиль WS отклонён" refuse_srv "simple или extended" 'parse_flags --ws-profile bogus'
+t "профиль WS несовместим с gRPC" not install_vless --transport grpc --ws-profile simple
+t "неверный параметр не меняет профиль" cmp "$T/first.yaml" "$T/etc/client/clash.yaml"
 install_vless --transport grpc; G=$(now GRPC_SERVICE)
 t "перешли на gRPC: свой порт и имя службы, ключ, путь и подписка прежние" same "$(now TRANSPORT GRPC_PORT VLESS_UUID XRAY_PORT WS_PATH SUB_TOKEN) $([[ $G =~ ^[0-9a-f]{20}$ ]] && echo имя)" "grpc 10002 $KEY 10000 $WS token имя"
 t "gRPC: всё настроено одинаково" all_agree grpc 10002 "$G"
@@ -242,6 +311,7 @@ BUSY="10001 10003" install_vless --transport xhttp; X=$(now XHTTP_PATH)
 t "перешли на XHTTP, 10001 занят, 10002 у gRPC, 10003 занят: порт 10004" same "$(now TRANSPORT XHTTP_PORT VLESS_UUID SUB_TOKEN) $([[ $X =~ ^/xhttp-[0-9a-f]{20}$ ]] && echo путь)" "xhttp 10004 $KEY token путь"
 t "XHTTP: всё настроено одинаково" all_agree xhttp 10004 "$X"
 install_vless --transport ws
+t "после смены транспорта и возврата на WS профиль прежний" cmp "$T/first.yaml" "$T/etc/client/clash.yaml"
 (NGINX_IS=1.18.0 install_vless --transport grpc)
 t "старый nginx: отказ, WebSocket остаётся как был" same "$(grep -c 'нужен nginx от 1.20' "$T/etc/screen") $(now TRANSPORT) $(cat "$T/etc/client/vless.txt")" "1 ws $WSLINK"
 t "вернулись на WebSocket: ссылка та же, что в начале" same "$(cat "$T/etc/client/vless.txt") $(now GRPC_SERVICE XHTTP_PATH)" "$WSLINK $G $X"
@@ -250,6 +320,14 @@ t "--rotate: новый ключ, прежних секретов нет ни у
 printf 'VLESS=1\nDOMAIN=vpn.example.com\nVLESS_UUID=%s\nWS_PATH=/old\nXRAY_PORT=10000\nSUB_TOKEN=token\n' $UUID >"$T/etc/state.env"
 install_vless
 t "обновление с 0.2.3: WebSocket, ключ, путь и порт прежние" same "$(now TRANSPORT VLESS_UUID WS_PATH XRAY_PORT SUB_TOKEN)" "ws $UUID /old 10000 token"
+t "прежняя установка сохраняет расширенный профиль" same "$(now WS_PROFILE) $(grep -c '&fp=chrome' "$T/etc/client/vless.txt") $(grep -c '^  - name: vless-cf-1$' "$T/etc/client/clash.yaml")" "extended 1 1"
+cp "$T/etc/client/clash.yaml" "$T/previous.yaml"
+install_vless --ws-profile simple
+install_vless
+t "выбор простого профиля сохраняется без смены ключа, пути и подписки" same "$(now WS_PROFILE VLESS_UUID WS_PATH SUB_TOKEN)" "simple $UUID /old token"
+t "при смене профиля отпечаток убран из YAML и ссылки" not grep -qE 'fingerprint|&fp=' "$T/etc/client/clash.yaml" "$T/etc/client/vless.txt"
+install_vless --ws-profile extended
+t "можно восстановить старый профиль WS" cmp "$T/previous.yaml" "$T/etc/client/clash.yaml"
 rollback_tls() {
     local rc=0
     cp -a "$T/etc" "$T/before" || return 1
@@ -496,6 +574,9 @@ for w in xhttp grpc; do way $w "ST[CF_IPS]='104.16.0.1 104.16.0.2'; render_clash
 group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | awk -v g="$2" '$1 == "-" { on = ($3 == g); next } /^    / && on' | sed 's/^ *//' | paste -sd ' '; } # файл группа
 field() { grep -E "^ +$2: " "$T/$1" | sed 's/.*: //' | sort | uniq -c | tr -s ' ' | sed 's/^ //' | paste -sd ' '; }
 CHECK="url: https://www.gstatic.com/generate_204 interval: 120 lazy: false tolerance: 50"
+srv eval 'ST[WS_PROFILE]=simple; render_clash 1 1' >"$T/ws-mieru"
+t "простой WS с mieru: первым идёт домен, вторым резерв" same "$(group ws-mieru WIRED)" "type: fallback proxies: [WIRED WS, mieru] $CHECK"
+t "добавление mieru не возвращает IP Cloudflare, Chrome или старые правила" not grep -qE 'vless-cf-|client-fingerprint|GEOSITE|GEOIP|^dns:' "$T/ws-mieru"
 KNOWN=$(sed -n 's/^readonly CF_KNOWN="\(.*\)"$/\1/p' server.sh)
 CF8="vless-cf-1, vless-cf-2, vless-cf-3, vless-cf-4, vless-cf-5, vless-cf-6, vless-cf-7, vless-cf-8"
 t "WIRED: адреса Cloudflare, потом mieru, домен последним" same "$(group c-both WIRED)" "type: fallback proxies: [$CF8, mieru, vless-ws] $CHECK"

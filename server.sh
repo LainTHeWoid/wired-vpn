@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.5 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.6 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.5"
+readonly WV_VERSION="0.2.6"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -68,7 +68,7 @@ readonly TRACE_URL="${WIRED_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}
 
 # ---------- параметры командной строки ----------
 YES=0
-O_DOMAIN="" O_EMAIL="" O_CERT="" O_TRANSPORT="" O_SITE="" O_DECOY="" O_XRAY_PORT=""
+O_DOMAIN="" O_EMAIL="" O_CERT="" O_TRANSPORT="" O_WS_PROFILE="" O_SITE="" O_DECOY="" O_XRAY_PORT=""
 O_EXIT="" O_PORT="" O_SERVER_IP="" O_ENTRY_IP="" O_EXIT_IP="" O_EXIT_GW=""
 O_REPLACE_MITA=0 O_WARP_TOS=0 O_NET_OK=0 O_ROTATE=0 O_PURGE=0
 HAS_TTY=0   # есть ли кому отвечать на вопросы
@@ -706,12 +706,15 @@ choose_transport() { # → O_TRANSPORT
         grpc=()
     fi
     choose O_TRANSPORT "Как передавать VLESS через Cloudflare?" "$(transport)" is_transport \
-        "ws|WebSocket — понимают все клиенты. Если не знаете, что выбрать, берите его" \
+        "ws|WebSocket — основной вариант для Clash и других клиентов с VLESS + WS" \
         "xhttp|XHTTP — обычные запросы к сайту. Нужен свежий клиент: Clash Verge Rev от 2.5.0 или v2rayN" "${grpc[@]}"
 }
 
 render_xray() { # порт uuid секрет sendThrough [способ домен]
-    local through="" tr=${5:-ws} net
+    local through="" tr=${5:-ws} net guest=""
+    if [[ -n ${ST[GUEST_UUID]:-} ]]; then
+        printf -v guest ', { "id": "%s" }' "${ST[GUEST_UUID]}"
+    fi
     [[ -z ${4:-} ]] || through=$'\n      "sendThrough": "'$4'",'
     case $tr in
         xhttp) net='"xhttpSettings": { "host": "'$6'", "path": "'$3'", "mode": "auto" }' ;;
@@ -727,7 +730,7 @@ render_xray() { # порт uuid секрет sendThrough [способ доме�
       "listen": "127.0.0.1",
       "port": $1,
       "protocol": "vless",
-      "settings": { "clients": [{ "id": "$2" }], "decryption": "none" },
+      "settings": { "clients": [{ "id": "$2" }$guest], "decryption": "none" },
       "streamSettings": { "network": "$tr", "security": "none", $net }
     }
   ],
@@ -1444,13 +1447,14 @@ server {
 EOF
 }
 
-# Подписка: только два точных адреса, только GET. Токен не должен попасть ни в один журнал nginx
+# По два точных адреса на подписку, только GET. Токен не должен попасть ни в один журнал nginx
 render_nginx_sub() { # токен
     local f extra
     for f in clash.yaml vless.txt; do
         extra=""
         # По этим заголовкам Clash сам обновляет профиль раз в 12 часов и знает его имя
         [[ $f != clash.yaml ]] || extra=$'\n        add_header Profile-Update-Interval 12 always;\n        add_header Content-Disposition "attachment; filename=wired-vpn.yaml" always;'
+        if [[ ${2:-} == guest ]]; then extra=${extra/wired-vpn.yaml/wired-vpn-guest.yaml}; fi
         cat <<EOF
     location = /sub/$1/$f {
         if (\$request_method != GET) { return 405; }
@@ -1581,6 +1585,7 @@ $folder
 EOF
     render_nginx_vless "$tr" "$2" "$3" "$other"
     [[ -z ${6:-} ]] || render_nginx_sub "$6"
+    [[ -z ${ST[GUEST_TOKEN]:-} ]] || render_nginx_sub "${ST[GUEST_TOKEN]}" guest
     cat <<EOF
     location / { $rest }
 }
@@ -1589,7 +1594,7 @@ EOF
 
 apply_nginx() { # читает новый конфиг из stdin
     local mode=0644
-    [[ -z $(st SUB_TOKEN) ]] || mode=0600 # внутри токен подписки, другим пользователям сервера он не нужен
+    [[ -z $(st SUB_TOKEN)$(st GUEST_TOKEN) ]] || mode=0600 # внутри токен подписки
     if put "$NGX" "$mode" root:root; then
         run nginx -t || die "nginx не принял конфиг"
         run systemctl reload-or-restart nginx
@@ -2127,6 +2132,8 @@ setup_mita_pkg() {
 }
 
 # ---------- файлы для клиентов ----------
+simple_ws() { [[ ${ST[TRANSPORT]:-ws} == ws && ${ST[WS_PROFILE]:-extended} == simple ]]; }
+
 clash_rules() {
     cat <<'EOF'
 rules:
@@ -2134,6 +2141,13 @@ rules:
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+EOF
+    if [[ ${1:-} == simple ]]; then
+        echo '  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve'
+        echo '  - MATCH,WIRED'
+        return
+    fi
+    cat <<'EOF'
 
   - GEOSITE,category-ru,DIRECT
   - DOMAIN-SUFFIX,ru,DIRECT
@@ -2242,9 +2256,9 @@ clash_vless() { # имя адрес
     tls: true
     udp: true
     servername: $(st DOMAIN)
-    client-fingerprint: chrome
-    skip-cert-verify: false
 EOF
+    simple_ws || echo '    client-fingerprint: chrome'
+    echo '    skip-cert-verify: false'
     case $tr in
         xhttp) cat <<EOF ;; # mihomo понимает XHTTP с версии 1.19.22, это Clash Verge Rev 2.5.0
     alpn: [h2]
@@ -2268,7 +2282,73 @@ EOF
 
 list() { local s; printf -v s '%s, ' "$@"; printf '%s' "${s%, }"; } # a b c → a, b, c
 
+clash_mieru() {
+    cat <<EOF
+  - name: mieru
+    type: mieru
+    server: $(st SERVER_PUBLIC)
+    port: $(st MIERU_PORT)
+    transport: TCP
+    udp: true
+    username: $(st MIERU_USER)
+    password: $(st MIERU_PASS)
+    multiplexing: MULTIPLEXING_LOW
+    traffic-pattern: $TRAFFIC_PATTERN
+EOF
+}
+
+clash_fallback() {
+    # Берётся первый доступный узел. При выборе по скорости mieru мог бы забрать весь трафик.
+    # DIRECT здесь быть не должно: Clash Verge помнит выбор из старых профилей.
+    cat <<EOF
+
+proxy-groups:
+  - name: WIRED
+    type: fallback
+    proxies: [$(list "$@")]
+    url: https://www.gstatic.com/generate_204
+    interval: 120
+    lazy: false
+    tolerance: 50
+
+EOF
+}
+
+render_simple_ws() { # mieru(0|1)
+    cat <<'EOF'
+# WIRED VPN. Внутри ключ доступа — не публикуйте этот файл.
+mixed-port: 17893
+allow-lan: false
+mode: rule
+ipv6: false
+log-level: info
+tun:
+  enable: false
+
+proxies:
+EOF
+    clash_vless "WIRED WS" "$(st DOMAIN)"
+    if (($1)); then
+        clash_mieru
+        clash_fallback "WIRED WS" mieru
+    else
+        cat <<'EOF'
+
+proxy-groups:
+  - name: WIRED
+    type: select
+    proxies: [WIRED WS]
+
+EOF
+    fi
+    clash_rules simple
+}
+
 render_clash() { # vless(0|1) mieru(0|1)
+    if (($1)) && simple_ws; then
+        render_simple_ws "$2"
+        return
+    fi
     local main=() ip
     # Напрямую, мимо VPN. Первым отвечает DoH или обычный DNS: если провайдер закрыл одно, работает другое
     local dns='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
@@ -2305,51 +2385,26 @@ EOF
     fi
     if (($2)); then
         main+=(mieru)
-        cat <<EOF
-  - name: mieru
-    type: mieru
-    server: $(st SERVER_PUBLIC)
-    port: $(st MIERU_PORT)
-    transport: TCP
-    udp: true
-    username: $(st MIERU_USER)
-    password: $(st MIERU_PASS)
-    multiplexing: MULTIPLEXING_LOW
-    traffic-pattern: $TRAFFIC_PATTERN
-EOF
+        clash_mieru
     fi
     if (($1)); then
         main+=("vless-$(transport)")
         clash_vless "${main[-1]}" "$(st DOMAIN)"
     fi
-    # Одна группа без вложенных: берётся первый узел, который отвечает у клиента. Не url-test: mieru идёт напрямую,
-    # почти всегда быстрее и забрал бы весь трафик, открыв IP сервера. tolerance читает только url-test, здесь она
-    # на случай, если тип поменяют. lazy: false — закрытый адрес заметен заранее, а не когда открывают сайт.
-    # DIRECT здесь быть не должно: Clash Verge помнит выбор из старых профилей
-    cat <<EOF
-
-proxy-groups:
-  - name: WIRED
-    type: fallback
-    proxies: [$(list "${main[@]}")]
-    url: https://www.gstatic.com/generate_204
-    interval: 120
-    lazy: false
-    tolerance: 50
-
-EOF
+    clash_fallback "${main[@]}"
     clash_rules
 }
 
 vless_link() {
-    local d s net
+    local d s net fp='&fp=chrome'
+    if simple_ws; then fp=""; fi
     d=$(st DOMAIN) s=$(tr_secret "$(transport)")
     case $(transport) in
         xhttp) net="alpn=h2&type=xhttp&host=$d&path=%2F${s#/}&mode=auto" ;;
         grpc) net="alpn=h2&type=grpc&host=$d&serviceName=$s" ;;
         *) net="alpn=http%2F1.1&type=ws&host=$d&path=%2F${s#/}" ;;
     esac
-    printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&%s#wired-vless\n' "$(st VLESS_UUID)" "$d" "$d" "$net"
+    printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s%s&%s#wired-vless\n' "$(st VLESS_UUID)" "$d" "$d" "$fp" "$net"
 }
 
 mieru_link() {
@@ -2385,15 +2440,36 @@ render_mieru_client() {
 EOF
 }
 
+render_guest() (
+    # Подстановка UUID действует только здесь. Секреты mieru принадлежат владельцу.
+    ST[VLESS_UUID]=${ST[GUEST_UUID]}
+    ST[WS_PROFILE]=simple
+    case $1 in
+        clash.yaml) render_clash 1 0 ;;
+        vless.txt) vless_link ;;
+    esac
+)
+
+write_guest_files() {
+    tx_save "$CLIENT/guest-vless.txt" "$CLIENT/guest-clash.yaml"
+    if [[ $(st VLESS) != 1 || -z $(st GUEST_UUID) ]]; then
+        rm -f "$CLIENT/guest-vless.txt" "$CLIENT/guest-clash.yaml"
+        return
+    fi
+    render_guest vless.txt >"$CLIENT/guest-vless.txt"
+    render_guest clash.yaml >"$CLIENT/guest-clash.yaml"
+}
+
 write_client_files() {
     local v=0 m=0 f
-    [[ $(st VLESS) != 1 ]] || cf_refresh
+    if [[ $(st VLESS) == 1 ]] && ! simple_ws; then cf_refresh; fi
     for f in vless.txt mieru.txt mieru-client.json clash.yaml; do tx_save "$CLIENT/$f"; done
     rm -f "$CLIENT"/{vless.txt,mieru.txt,mieru-client.json,clash.yaml}
     [[ $(st VLESS) != 1 ]] || { v=1; vless_link >"$CLIENT/vless.txt"; }
     [[ $(st MIERU) != 1 ]] || { m=1; mieru_link >"$CLIENT/mieru.txt"; render_mieru_client >"$CLIENT/mieru-client.json"; }
     ((v + m == 0)) || render_clash "$v" "$m" >"$CLIENT/clash.yaml"
-    [[ -z $(st SUB_TOKEN) ]] || tx_undo sub_resync
+    write_guest_files
+    [[ -z $(st SUB_TOKEN)$(st GUEST_TOKEN) ]] || tx_undo sub_resync
     sub_sync || die "не записались файлы подписки в $SUB_ROOT (место на диске?)"
 }
 
@@ -2416,19 +2492,29 @@ nginx_group() { # группа, от которой работает nginx
     printf '%s' "${g:-$(id -gn "$u" 2>/dev/null || echo www-data)}"
 }
 
-# Привести $SUB_ROOT к текущему состоянию: один токен — одна папка. Нет подписки — нет и папок
-sub_sync() {
-    local t g f
-    t=$(st SUB_TOKEN)
-    if [[ $(st VLESS) != 1 ]] || ! is_token "$t"; then rm -rf -- "$SUB_ROOT"; return 0; fi
-    g=$(nginx_group)
+sub_install() { # токен, группа nginx, префикс файлов
+    local t=$1 g=$2 prefix=$3 f
+    is_token "$t" || return 1
     # nginx может открыть файл по адресу, но список папок не прочитает никто, кроме root
     install -d -m 0710 -o root -g "$g" "$SUB_ROOT" "$SUB_ROOT/$t" 2>/dev/null || return 1
     for f in clash.yaml vless.txt; do
-        install -m 0640 -o root -g "$g" "$CLIENT/$f" "$SUB_ROOT/$t/$f.new" 2>/dev/null || return 1
+        install -m 0640 -o root -g "$g" "$CLIENT/$prefix$f" "$SUB_ROOT/$t/$f.new" 2>/dev/null || return 1
         mv -f "$SUB_ROOT/$t/$f.new" "$SUB_ROOT/$t/$f" 2>/dev/null || return 1
     done
-    find "$SUB_ROOT" -mindepth 1 -maxdepth 1 ! -name "$t" -exec rm -rf -- {} + 2>/dev/null
+}
+
+# Отдельная папка на каждый действующий токен. Устаревшие адреса удаляем после записи обоих профилей.
+sub_sync() {
+    local owner guest g
+    owner=$(st SUB_TOKEN) guest=$(st GUEST_TOKEN)
+    if [[ $(st VLESS) != 1 || -z $owner$guest ]]; then rm -rf -- "$SUB_ROOT"; return 0; fi
+    if [[ -n $guest ]]; then
+        [[ -n $(st GUEST_UUID) && $guest != "$owner" ]] || return 1
+    fi
+    g=$(nginx_group)
+    if [[ -n $owner ]]; then sub_install "$owner" "$g" "" || return 1; fi
+    if [[ -n $guest ]]; then sub_install "$guest" "$g" guest- || return 1; fi
+    find "$SUB_ROOT" -mindepth 1 -maxdepth 1 ! -name "$owner" ! -name "$guest" -exec rm -rf -- {} + 2>/dev/null
 }
 sub_resync() { state_load; sub_sync; } # для отката: состояние и файлы клиентов уже вернулись
 
@@ -2439,22 +2525,24 @@ sub_get() { # файл токен [параметры curl...] — адрес и
     probe_https "$@" -K - <<<"url = \"$u\"" || true
 }
 
-check_sub_local() {
+check_sub_local() { # [токен префикс]
+    local token=${1:-$(st SUB_TOKEN)} prefix=${2:-}
     local r=(-m 8 --resolve "$(st DOMAIN):443:127.0.0.1") f i good
     for f in clash.yaml vless.txt; do
         good=0
         for ((i = 0; i < 10; i++)); do # nginx перечитывает настройки не мгновенно
-            if cmp -s "$CLIENT/$f" <(sub_get "$f" "$(st SUB_TOKEN)" "${r[@]}"); then good=1; break; fi
+            if cmp -s "$CLIENT/$prefix$f" <(sub_get "$f" "$token" "${r[@]}"); then good=1; break; fi
             sleep 0.3
         done
         ((good)) || { bad "nginx не отдаёт файл подписки $f"; return 1; }
     done
-    ok "Подписка отдаётся (clash.yaml и vless.txt)"
+    if [[ $prefix == guest- ]]; then ok "Подписка второго пользователя работает"
+    else ok "Подписка владельца работает"; fi
 }
 
-check_sub_public() { # подсказки, не ошибка
+check_sub_public() { # [токен] подсказки, не ошибка
     local c
-    c=$(sub_get clash.yaml "$(st SUB_TOKEN)" -m 15 -o /dev/null -w '%{http_code}')
+    c=$(sub_get clash.yaml "${1:-$(st SUB_TOKEN)}" -m 15 -o /dev/null -w '%{http_code}')
     case $c in
         200) ok "Подписка открывается через Cloudflare" ;;
         403 | 429 | 503) warn "Cloudflare не пропустил запрос к подписке (код $c). Clash тоже не скачает: отключите для домена Bot Fight Mode и режим Under Attack." ;;
@@ -2463,9 +2551,9 @@ check_sub_public() { # подсказки, не ошибка
 }
 
 show_subscription() {
-    title "Подписка — профиль в Clash обновляется сам"
+    title "Подписка владельца для Clash / Mihomo — импортируйте ссылку в «Профили»"
     sub_url clash.yaml; echo
-    note "то же для клиентов, которым нужна ссылка vless://"
+    note "Для клиентов с подпиской VLESS"
     sub_url vless.txt; echo
     note "добавить в Clash одним нажатием: вставьте в адресную строку браузера"
     sub_link; echo
@@ -2484,7 +2572,7 @@ persist_self() {
 
 # ---------- команды ----------
 cmd_install_vless() {
-    local domain email cert decoy tr xport uuid secret through="" exit_mode strangers=none was was_tr=""
+    local domain email cert decoy tr xport uuid secret through="" exit_mode strangers=none was was_tr="" ws_profile
     preflight
     say ""
     title "VLESS через Cloudflare"
@@ -2514,6 +2602,15 @@ cmd_install_vless() {
     [[ $(st VLESS) != 1 ]] || was_tr=$(transport)
     choose_transport
     tr=$O_TRANSPORT
+    # До появления WS_PROFILE все профили были расширенными. Не меняем их при обновлении.
+    if [[ -n $O_WS_PROFILE ]]; then
+        [[ $tr == ws ]] || die "--ws-profile применим только к WebSocket (--transport ws)"
+        ws_profile=$O_WS_PROFILE
+    elif [[ -n $was_tr ]]; then
+        ws_profile=$(st WS_PROFILE extended)
+    else
+        ws_profile=simple
+    fi
     ask O_XRAY_PORT "Внутренний порт Xray" "$(tr_port_default "$tr")" is_port
     xport=$O_XRAY_PORT
     choose O_EXIT "Куда выходить в интернет?" "$(st VLESS_EXIT direct)" is_exit_vless \
@@ -2575,7 +2672,7 @@ cmd_install_vless() {
 
     [[ $was == "$domain" ]] || unset 'ST[CF_IPS]' # адреса были от другого домена
     ST[VLESS]=1 ST[DOMAIN]=$domain ST[LE_EMAIL]=$email ST[CERT_METHOD]=$cert ST[SITE]=$O_SITE
-    ST[TRANSPORT]=$tr ST[$(tr_port_key "$tr")]=$xport ST[$(tr_key "$tr")]=$secret ST[VLESS_UUID]=$uuid ST[VLESS_EXIT]=$exit_mode
+    ST[TRANSPORT]=$tr ST[WS_PROFILE]=$ws_profile ST[$(tr_port_key "$tr")]=$xport ST[$(tr_key "$tr")]=$secret ST[VLESS_UUID]=$uuid ST[VLESS_EXIT]=$exit_mode
     if [[ $O_SITE == redirect ]]; then ST[DECOY]=$decoy
     # Прежние сайты не забываем: удалять их надо вместе с VLESS
     elif [[ " $(st SITES) " != *" $domain "* ]]; then ST[SITES]="$(st SITES)${ST[SITES]:+ }$domain"; fi
@@ -2589,6 +2686,13 @@ cmd_install_vless() {
     fw_note "443/tcp и 80/tcp"
     say ""
     ok "VLESS установлен"
+    if [[ -n $(st GUEST_UUID) ]]; then
+        if [[ $was != "$domain" ]]; then
+            note "У второго пользователя тоже сменился адрес подписки. Его ссылки доступны в пункте 7."
+        elif [[ $was_tr != "$tr" || $O_ROTATE == 1 ]]; then
+            note "Второму пользователю тоже нужно обновить профиль. Его ключ сохранён."
+        fi
+    fi
     if [[ -n $was && $was != "$domain" ]]; then
         warn "Домен сменился. Ссылки и адрес подписки с $was больше не работают, добавьте в клиенты новые"
         note "Сертификат $was оставлен (удалить: certbot delete --cert-name $was)"
@@ -2601,15 +2705,34 @@ cmd_install_vless() {
     fi
     [[ $tr != xhttp ]] || note "XHTTP понимают Clash Verge Rev от 2.5.0, v2rayN и другие клиенты на свежем Xray. Старый клиент обновите"
     [[ $O_SITE != page ]] || note "Файлы сайта можно заменить своими: $SITE_ROOT/$domain"
-    note "VPN не подключается, хотя здесь всё работает? Проверьте адреса Cloudflare из своей сети: cf-probe, см. README"
-    if [[ -z $(st SUB_TOKEN) ]]; then note "Чтобы профиль в Clash обновлялся сам: wired-vpn subscription"
-    elif ((O_ROTATE)); then note "Адрес подписки прежний: клиенты сами получат новые ключи. Сменить и его: wired-vpn subscription --rotate"; fi
+    if [[ -n $(st SUB_TOKEN) ]] && ((O_ROTATE)); then
+        note "Адрес подписки прежний. Клиенты сами получат новые ключи. Сменить и адрес можно через wired-vpn subscription --rotate"
+    fi
     show_after_install
 }
 
-cmd_subscription() { # создать или обновить подписку, --rotate — новый адрес
-    local token old strangers=none backup tr
+apply_subscription_nginx() {
+    local tr strangers=none
     tr=$(transport)
+    # Сохраняем обработку чужих доменов, другие сайты могли появиться уже после установки.
+    case $(cat "$NGX" 2>/dev/null) in *ssl_reject_handshake*) strangers=reject ;; *"$ETC/dummy.crt"*) strangers=dummy ;; esac
+    { render_nginx_http "$(st DOMAIN)"
+      render_nginx_https "$(st DOMAIN)" "$(tr_secret "$tr")" "$(tr_port "$tr")" "$(site_url)" "$strangers" "$(st SUB_TOKEN)" "$tr"; } >"$ETC/nginx.tmp"
+    apply_nginx <"$ETC/nginx.tmp"
+    rm -f "$ETC/nginx.tmp"
+}
+
+check_subscriptions() {
+    if [[ -n $(st SUB_TOKEN) ]]; then
+        check_sub_local || return 1
+    fi
+    if [[ -n $(st GUEST_TOKEN) ]]; then
+        check_sub_local "$(st GUEST_TOKEN)" guest- || return 1
+    fi
+}
+
+cmd_subscription() { # создать или обновить подписку, --rotate — новый адрес
+    local token old backup
     [[ $(st VLESS) == 1 ]] || die "подписка работает через домен VLESS. Сначала установите его: wired-vpn install-vless"
     nginx -t >>"$LOG" 2>&1 || die "в настройках nginx ошибка. Сначала исправьте: nginx -t"
     old=$(st SUB_TOKEN)
@@ -2620,14 +2743,9 @@ cmd_subscription() { # создать или обновить подписку, 
     ST[SUB_TOKEN]=$token
     step "$( ((O_ROTATE)) && echo "Меняю адрес подписки" || echo "Обновляю подписку")"
     write_client_files
-    # Блок «чужое имя» оставляем таким, какой он сейчас: чужие сайты могли появиться уже после установки
-    case $(cat "$NGX" 2>/dev/null) in *ssl_reject_handshake*) strangers=reject ;; *"$ETC/dummy.crt"*) strangers=dummy ;; esac
     tx_undo resync_nginx
-    { render_nginx_http "$(st DOMAIN)"
-      render_nginx_https "$(st DOMAIN)" "$(tr_secret "$tr")" "$(tr_port "$tr")" "$(site_url)" "$strangers" "$token" "$tr"; } >"$ETC/nginx.tmp"
-    apply_nginx <"$ETC/nginx.tmp"
-    rm -f "$ETC/nginx.tmp"
-    check_sub_local || die "проверка подписки на сервере не прошла"
+    apply_subscription_nginx
+    check_subscriptions || die "проверка подписки на сервере не прошла"
     if [[ -n $old && $old != "$token" ]]; then
         [[ $(sub_get clash.yaml "$old" -m 8 --resolve "$(st DOMAIN):443:127.0.0.1" -o /dev/null -w '%{http_code}') != 200 ]] || die "старый адрес всё ещё открывается"
         ok "Старый адрес больше не работает"
@@ -2641,6 +2759,73 @@ cmd_subscription() { # создать или обновить подписку, 
     check_sub_public
     say ""
     show_subscription
+}
+
+# ---------- второй пользователь VLESS ----------
+show_guest() {
+    [[ -n $(st GUEST_UUID) && -n $(st GUEST_TOKEN) ]] || die "Сначала добавьте второго пользователя в пункте 7 меню wired-vpn"
+    title "Второй пользователь VLESS — $(tr_name "$(transport)")"
+    note "Clash / Mihomo — импортируйте эту ссылку и выберите профиль в разделе «Профили»"
+    sub_url clash.yaml "$(st GUEST_TOKEN)"; echo
+    note "Ссылка для импорта одного узла VLESS"
+    cat "$CLIENT/guest-vless.txt"
+    note "Файл на сервере — $CLIENT/guest-clash.yaml"
+    warn "Передайте эти данные только второму пользователю. Они дают доступ к VPN."
+}
+
+cmd_guest() {
+    local action=$1 old tr port secret through="" question
+    [[ $(st VLESS) == 1 ]] || die "Сначала установите VLESS в пункте 1 меню wired-vpn"
+    old=$(st GUEST_TOKEN)
+    case $action in
+        show) show_guest; return ;;
+        add)
+            if [[ -n $(st GUEST_UUID) ]]; then
+                say "Второй пользователь уже добавлен. Ключ сохранён."
+                if ((HAS_TTY)); then show_guest; fi
+                return 0
+            fi
+            question="Создать отдельный ключ VLESS и подписку для второго пользователя?" ;;
+        rotate)
+            [[ -n $(st GUEST_UUID) ]] || die "Второй пользователь ещё не добавлен"
+            question="Заменить ключ и ссылку второго пользователя? Старый профиль перестанет работать." ;;
+        remove)
+            if [[ -z $(st GUEST_UUID) ]]; then say "Второго пользователя нет."; return 0; fi
+            question="Отключить второго пользователя и удалить его подписку?" ;;
+        *) die "Выберите guest add, show, rotate или remove" ;;
+    esac
+    note "Xray перезапустится. Подключения могут ненадолго прерваться."
+    if ((!YES)) && ! confirm "$question" n; then say "Отменено."; return 0; fi
+    preflight
+    nginx -t >>"$LOG" 2>&1 || die "в настройках nginx ошибка. Сначала исправьте: nginx -t"
+    tr=$(transport) port=$(tr_port "$tr") secret=$(tr_secret "$tr")
+    if [[ $(st VLESS_EXIT) == ip2 ]]; then through=$(st EXIT_LOCAL)
+    elif [[ $(st DUAL_IP) == 1 ]]; then through=$(st ENTRY_LOCAL); fi
+    tx_begin "guest-$action"
+    if [[ $action == remove ]]; then
+        unset 'ST[GUEST_UUID]' 'ST[GUEST_TOKEN]'
+    else
+        ST[GUEST_UUID]=$(</proc/sys/kernel/random/uuid)
+        ST[GUEST_TOKEN]=$(openssl rand -hex 24)
+        [[ -n ${ST[GUEST_UUID]} && ${ST[GUEST_UUID]} != "$(st VLESS_UUID)" ]] || die "не создан отдельный ключ"
+        is_token "${ST[GUEST_TOKEN]}" || die "не создан адрес подписки"
+    fi
+    tx_undo resync_nginx
+    setup_xray "$port" "$(st VLESS_UUID)" "$secret" "$through" "$tr" "$(st DOMAIN)"
+    write_guest_files
+    tx_undo sub_resync
+    sub_sync || die "не записались файлы подписки"
+    apply_subscription_nginx
+    check_vless_local "$(st DOMAIN)" "$secret" "$(site_mode)" "$tr" || die "проверка VLESS не прошла"
+    check_subscriptions || die "проверка подписок не прошла"
+    if [[ -n $old && -d $SUB_ROOT/$old ]]; then die "не удалена прежняя подписка"; fi
+    state_save
+    persist_self
+    tx_commit
+    if [[ $action == remove ]]; then ok "Доступ второго пользователя отключён"; return 0; fi
+    ok "Второй пользователь настроен"
+    check_sub_public "$(st GUEST_TOKEN)"
+    if ((HAS_TTY)); then show_guest; else note "Посмотреть ссылку на сервере — sudo wired-vpn guest show"; fi
 }
 
 variant_name() { case $1 in warp) echo "с WARP" ;; ip2) echo "с двумя IP" ;; *) echo "обычная" ;; esac; }
@@ -2777,7 +2962,7 @@ cmd_show() {
     say ""
     if [[ -f $CLIENT/vless.txt ]]; then
         shown=1
-        title "VLESS — ссылка для телефона и Clash:"
+        title "Владелец — VLESS через $(tr_name "$(transport)")"
         cat "$CLIENT/vless.txt"
         say ""
     fi
@@ -2790,7 +2975,10 @@ cmd_show() {
     if ((!shown)); then say "Пока ничего не установлено."; return 0; fi
     if [[ $(st VLESS) == 1 && -n $(st SUB_TOKEN) ]]; then show_subscription; say ""; fi
     title "Файлы на сервере (внутри пароли — не публикуйте):"
-    note "$CLIENT/clash.yaml          профиль Clash Verge Rev"
+    note "$CLIENT/clash.yaml          профиль Clash / Mihomo"
+    if [[ $(st VLESS) == 1 && -z $(st SUB_TOKEN) ]]; then
+        note "Для Clash выберите пункт 6 «Подписка» в меню wired-vpn и импортируйте первую ссылку HTTPS."
+    fi
     [[ ! -f $CLIENT/mieru-client.json ]] || note "$CLIENT/mieru-client.json   конфиг mieru.exe / mieru"
 }
 
@@ -2809,7 +2997,8 @@ cmd_status() {
         else bad "Нет сертификата"; fails=1; fi
         check_vless_local "$d" "$(tr_secret "$tr")" "$(site_mode)" "$tr" || fails=1
         check_vless_public "$d" "$(tr_secret "$tr")" "$(site_mode)" "$tr"
-        if [[ -n $(st SUB_TOKEN) ]]; then check_sub_local || fails=1; fi
+        if [[ -n $(st GUEST_UUID) ]]; then note "Второй пользователь VLESS добавлен"; fi
+        check_subscriptions || fails=1
         check_meta wired-xray
     fi
     if [[ $(st MIERU) == 1 ]]; then
@@ -2865,7 +3054,8 @@ remove_vless() {
     for s in $(st SITES); do site_remove "$s"; done
     fw_revoke 80/tcp 443/tcp
     unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[SITE]' 'ST[SITES]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]' \
-        'ST[TRANSPORT]' 'ST[XHTTP_PATH]' 'ST[XHTTP_PORT]' 'ST[GRPC_SERVICE]' 'ST[GRPC_PORT]'
+        'ST[TRANSPORT]' 'ST[WS_PROFILE]' 'ST[XHTTP_PATH]' 'ST[XHTTP_PORT]' 'ST[GRPC_SERVICE]' 'ST[GRPC_PORT]' \
+        'ST[GUEST_UUID]' 'ST[GUEST_TOKEN]'
     ok "VLESS удалён. Пакеты nginx и certbot оставлены: ими могут пользоваться другие сайты."
 }
 
@@ -2941,6 +3131,33 @@ preflight() {
 
 pause() { printf '\n%s::%s Enter — назад в меню ' "$C_B$C_A" "$C_0" >&2; read -r _ <&3 || exit 0; }
 
+client_menu() {
+    local pick
+    if [[ $(st VLESS) != 1 ]]; then note "Сначала установите VLESS в пункте 1"; pause; return; fi
+    title "Клиенты VLESS — $(tr_name "$(transport)")"
+    item 1 "Владелец — показать ссылки и файлы"
+    if [[ -n $(st GUEST_UUID) ]]; then
+        item 2 "Второй пользователь — показать его профиль и ссылку"
+        item 3 "Сменить ключ и ссылку второго пользователя"
+        item 4 "Отключить второго пользователя"
+    else
+        item 2 "Добавить второго пользователя с отдельным ключом и подпиской"
+    fi
+    item 0 "Назад"
+    printf '\n%s::%s Выберите пункт: ' "$C_B$C_A" "$C_0" >&2
+    IFS= read -r pick <&3 || return 0
+    case $pick in
+        1) cmd_show ;;
+        2)
+            if [[ -n $(st GUEST_UUID) ]]; then bash "$SELF" guest show <&3 || true
+            else bash "$SELF" guest add <&3 || true; fi ;;
+        3) [[ -z $(st GUEST_UUID) ]] || bash "$SELF" guest rotate <&3 || true ;;
+        4) [[ -z $(st GUEST_UUID) ]] || bash "$SELF" guest remove <&3 || true ;;
+        *) return 0 ;;
+    esac
+    pause
+}
+
 cmd_menu() {
     local c
     while :; do
@@ -2948,10 +3165,11 @@ cmd_menu() {
         banner
         item 1 "VLESS через Cloudflare: установить или изменить"
         item 2 "mieru: установить или изменить (обычная, с WARP, с двумя IP)"
-        item 3 "Показать ссылки и файлы для клиентов"
+        item 3 "Показать ссылки и файлы владельца"
         item 4 "Проверить, всё ли работает"
         item 5 "Удалить"
-        item 6 "Подписка: профиль в Clash обновляется сам"
+        item 6 "Подписка владельца для Clash"
+        item 7 "Клиенты VLESS — управление доступом"
         item 0 "Выход"
         printf '\n%s::%s Выберите пункт: ' "$C_B$C_A" "$C_0" >&2
         IFS= read -r c <&3 || return 0
@@ -2980,6 +3198,7 @@ cmd_menu() {
                     2) bash "$SELF" subscription --rotate <&3 || true; pause ;;
                 esac
                 ;;
+            7) client_menu ;;
             0 | q) return 0 ;;
             *) warn "Нет такого пункта" ;;
         esac
@@ -2997,6 +3216,10 @@ wired-vpn install-mieru [...]    mieru (mita), три варианта:
 wired-vpn show                   ссылки и файлы для клиентов
 wired-vpn subscription           подписка для Clash: создать, обновить, показать адреса (нужен VLESS)
     --rotate                       новый адрес, старый перестанет работать
+wired-vpn guest add              добавить второго пользователя VLESS с отдельным ключом и подпиской
+wired-vpn guest show             показать только его ссылки
+wired-vpn guest rotate           заменить его ключ и адрес подписки
+wired-vpn guest remove           отключить его доступ
 wired-vpn status                проверка
 wired-vpn uninstall [vless|mieru|all] [--purge]
 
@@ -3009,10 +3232,12 @@ wired-vpn uninstall [vless|mieru|all] [--purge]
 VLESS:
   --exit direct|ip2
   --domain ДОМЕН  --email ПОЧТА  --cert http|dns  --xray-port 10000
-  --transport ws        WebSocket, понимают все клиенты (так по умолчанию)
+  --transport ws        WebSocket (по умолчанию), нужен клиент с поддержкой VLESS + WS
   --transport xhttp     XHTTP, нужен свежий клиент: Clash Verge Rev от 2.5.0 или v2rayN
   --transport grpc      gRPC, сначала включите его в Cloudflare: Network → gRPC. Не для Ubuntu 22.04
                         При смене способа ключи не меняются. Без параметра остаётся прежний способ
+  --ws-profile simple   WebSocket по домену без заданного отпечатка TLS (новые установки)
+  --ws-profile extended WebSocket с несколькими адресами Cloudflare и прежними правилами
   --site page           посторонние видят простой сайт, установщик создаст его сам (так по умолчанию)
   --site redirect  --decoy URL      посторонние попадают на другой сайт
   Токен Cloudflare для --cert dns: переменная окружения WIRED_CF_TOKEN
@@ -3035,9 +3260,12 @@ parse_flags() {
             --replace-mita) O_REPLACE_MITA=1 ;;
             --accept-warp-tos) O_WARP_TOS=1 ;;
             --accept-net-change) O_NET_OK=1 ;;
-            --domain | --email | --cert | --transport | --site | --decoy | --xray-port | --exit | --port | --server-ip | --entry-ip | --exit-ip | --exit-gw)
+            --domain | --email | --cert | --transport | --ws-profile | --site | --decoy | --xray-port | --exit | --port | --server-ip | --entry-ip | --exit-ip | --exit-gw)
                 (($# >= 2)) || die "у параметра $1 нет значения"
                 case $1 in
+                    --ws-profile)
+                        [[ $2 == simple || $2 == extended ]] || die "для --ws-profile укажите simple или extended"
+                        O_WS_PROFILE=$2 ;;
                     --domain) O_DOMAIN=$2 ;; --email) O_EMAIL=$2 ;; --cert) O_CERT=$2 ;; --site) O_SITE=$2 ;; --decoy) O_DECOY=$2 ;;
                     --transport) O_TRANSPORT=$2 ;; --xray-port) O_XRAY_PORT=$2 ;; --exit) O_EXIT=$2 ;; --port) O_PORT=$2 ;; --server-ip) O_SERVER_IP=$2 ;;
                     --entry-ip) O_ENTRY_IP=$2 ;; --exit-ip) O_EXIT_IP=$2 ;; --exit-gw) O_EXIT_GW=$2 ;;
@@ -3054,6 +3282,10 @@ parse_flags() {
 main() {
     parse_flags "$@"
     local cmd=${ARGS[0]:-menu}
+    [[ -z $O_WS_PROFILE || $cmd == install-vless ]] || die "--ws-profile применим только к install-vless"
+    if [[ $cmd == guest ]]; then
+        ((${#ARGS[@]} == 2 && !O_ROTATE)) || die "Выберите guest add, show, rotate или remove"
+    fi
     case $cmd in help | --help | -h) cmd_help; return 0 ;; version) echo "$WV_VERSION"; return 0 ;; esac
     need_root
     trap 'on_err $? $LINENO' ERR
@@ -3063,12 +3295,12 @@ main() {
     open_tty
     case $cmd in
         menu) ((HAS_TTY)) || die "меню работает только в терминале. Без вопросов: install-mieru --yes или install-vless --domain ДОМЕН --yes" ;;
-        install-vless | install-mieru | uninstall | subscription)
+        install-vless | install-mieru | uninstall | subscription | guest)
             CMD=$cmd
             trap on_exit EXIT
             log "=== $CMD: начало, версия $WV_VERSION$( ((HAS_TTY)) || echo ", без терминала")"
             # subscription вопросов не задаёт, поэтому работает и без --yes
-            [[ $CMD == subscription ]] || ((HAS_TTY || YES)) || die "нет терминала, отвечать на вопросы некому. Добавьте --yes и нужные параметры (список: help)"
+            [[ $CMD == subscription || ( $CMD == guest && ${ARGS[1]:-} == show ) ]] || ((HAS_TTY || YES)) || die "нет терминала, отвечать на вопросы некому. Добавьте --yes и нужные параметры (список: help)"
             exec 9>/run/wired-vpn.lock
             flock -n 9 || die "установщик уже запущен в другом окне"
             ;;
@@ -3080,6 +3312,7 @@ main() {
         install-mieru) cmd_install_mieru ;;
         show) cmd_show ;;
         subscription) cmd_subscription ;;
+        guest) cmd_guest "${ARGS[1]}" ;;
         status) trap - ERR; cmd_status ;;
         uninstall) cmd_uninstall "${ARGS[1]:-all}" ;;
         *) die "неизвестная команда «$cmd». Справка: wired-vpn help" ;;
