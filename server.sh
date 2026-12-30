@@ -174,14 +174,13 @@ celebrate() {
 
 # Шапка меню в духе fastfetch: слева знак, справа то, что сейчас на сервере
 banner() {
-    local i os n ink clients="0 из 2" vless="не установлен" subs="выключены"
-    local -a mark=('▄▄             ▄▄'
-                   ' ██           ██ '
-                   ' ▀██    ▄    ██▀ '
-                   '  ▀██  ███  ██▀  '
-                   '   ▀███▀ ▀███▀   '
-                   '    ▀▀     ▀▀    ')
-    local -a info=() blue=(159 117 81 39 33 32) swatch=(236 242 249 255 25 32 39 81)
+    local i os clients="0 из 2" vless="не установлен" subs="выключены"
+    local -a mark=('o             o'
+                   ' \     o     /'
+                   '  \   / \   /'
+                   '   \ /   \ /'
+                   '    o     o')
+    local -a info=() swatch=(236 242 249 255 25 32 39 81)
     os=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\).*/\1/p' /etc/os-release 2>/dev/null || true)
     if [[ $(st VLESS) == 1 ]]; then
         vless="$(tr_name "$(transport)") · $(st DOMAIN)"
@@ -200,10 +199,7 @@ banner() {
         "Подписки|$subs")
     say ""
     for i in "${!info[@]}"; do
-        ink=$C_A
-        if ((COLORS >= 256 && i < ${#blue[@]})); then printf -v ink '\e[38;5;%dm' "${blue[i]}"; fi
-        n="${mark[i]:-}                 "
-        printf '  %s%s%s   ' "$ink" "${n:0:17}" "$C_0" >&2
+        printf '  %s%-17s%s   ' "$C_A" "${mark[i]:-}" "$C_0" >&2
         if [[ ${info[i]} == *"|"* ]]; then fact "${info[i]%%|*}" "${info[i]#*|}"; else printf ' %s\n' "${info[i]}" >&2; fi
     done
     if ((COLORS >= 256)); then
