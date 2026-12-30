@@ -75,11 +75,10 @@ personal() {
 }
 if compgen -G 'clash_*.yaml' >/dev/null; then t "ничего из clash_*.yaml не попало в проект" personal; else no "clash_*.yaml рядом нет — сверять не с чем"; fi
 public_ips() {
-    local found nets
-    nets=$(sed -nE 's/^readonly CF_(NETS|KNOWN)="(.*)"$/\2/p' server.sh | tr ' ' '\n' | sed 's|/.*||; s/\./\\./g' | paste -sd '|') # общие сети Cloudflare
+    local found
     found=$(grep -ohE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "${FILES[@]}" | sort -u |
-        grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$|9\.9\.9\.9$|198\.1[89]\.)' | grep -vxE "${nets:-нет}|104\.16\.0\.[1-9]")
-    [[ -z $found ]] || { echo "$found"; return 1; }
+        grep -vE '^(0\.|10\.|127\.|128\.0\.0\.0|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.64\.|224\.|255\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|100\.100\.100\.200$|1\.1\.1\.1$|8\.8\.8\.8$|9\.9\.9\.9$|198\.1[89]\.)')
+    [[ -z $found ]] || { echo "Обнаружен публичный IP за пределами списка служебных адресов"; return 1; }
 }
 t "нет чужих публичных IP" public_ips
 uuids() { ! grep -nHoiE '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b' "${FILES[@]}" | grep -v '11111111-2222-4333-8444-555555555555'; }
@@ -198,7 +197,6 @@ install_vless() (
     exec 3</dev/null
     for f in log preflight preflight_nginx ensure_dirs tx_begin tx_save tx_undo tx_commit apt_install fw_allow setup_cert site_create sub_sync \
         nginx_others persist_self check_vless_public celebrate fw_note show_after_install; do eval "$f() { :; }"; done
-    cf_refresh() { touch "$T/refreshed"; }
     cert_ok() { :; }
     nginx_version() { echo "${NGINX_IS:-1.24.0}"; }
     port_owner() { [[ " $BUSY " != *" $2 "* ]] || echo python3; }
@@ -224,7 +222,7 @@ all_agree() { # способ порт секрет: Xray, nginx, проверк�
 }
 command -v python3 >/dev/null || all_agree() { :; }
 t "WebSocket: всё настроено одинаково" all_agree ws 10000 "$WS"
-t "новый WebSocket: один домен, без подбора IP" same "$(now WS_PROFILE) $(grep -c '^    type: vless' "$T/etc/client/clash.yaml") $(test -f "$T/refreshed" && echo refresh || echo domain)" "simple 1 domain"
+t "новый WebSocket: один домен, без подбора IP" same "$(now WS_PROFILE) $(grep -c '^    type: vless' "$T/etc/client/clash.yaml") $(sed -n 's/^    server: //p' "$T/etc/client/clash.yaml")" "simple 1 vpn.example.com"
 t "новый WebSocket: ссылка без заданного отпечатка" same "$WSLINK" \
     "vless://$KEY@vpn.example.com:443?encryption=none&security=tls&sni=vpn.example.com&alpn=http%2F1.1&type=ws&host=vpn.example.com&path=%2F${WS#/}#wired-vless"
 cp "$T/etc/client/clash.yaml" "$T/first.yaml"
@@ -277,7 +275,6 @@ simple_subscription() (
         done
         command install "${args[@]}"
     }
-    cf_refresh() { exit 1; }
     state_load
     ST[SUB_TOKEN]=$(printf '%048d' 1)
     write_client_files
@@ -305,10 +302,11 @@ t "старый nginx: отказ, WebSocket остаётся как был" sam
 t "вернулись на WebSocket: ссылка та же, что в начале" same "$(cat "$T/etc/client/vless.txt") $(now GRPC_SERVICE XHTTP_PATH)" "$WSLINK $G $X"
 install_vless --transport grpc --rotate
 t "--rotate: новый ключ, прежних секретов нет ни у одного способа" not grep -qE "$KEY|$WS|$G|$X" "$T/etc/state.env" "$T/etc/client/vless.txt" "$T/etc/client/clash.yaml" "$T/etc/xray.json" "$T/etc/nginx.conf"
-printf 'VLESS=1\nDOMAIN=vpn.example.com\nVLESS_UUID=%s\nWS_PATH=/old\nXRAY_PORT=10000\nSUB_TOKEN=token\n' $UUID >"$T/etc/state.env"
+printf 'VLESS=1\nDOMAIN=vpn.example.com\nVLESS_UUID=%s\nWS_PATH=/old\nXRAY_PORT=10000\nSUB_TOKEN=token\nCF_IPS=192.0.2.61 192.0.2.62\n' $UUID >"$T/etc/state.env"
 install_vless
 t "обновление с 0.2.3: WebSocket, ключ, путь и порт прежние" same "$(now TRANSPORT VLESS_UUID WS_PATH XRAY_PORT SUB_TOKEN)" "ws $UUID /old 10000 token"
-t "прежняя установка сохраняет расширенный профиль" same "$(now WS_PROFILE) $(grep -c '&fp=chrome' "$T/etc/client/vless.txt") $(grep -c '^  - name: vless-cf-1$' "$T/etc/client/clash.yaml")" "extended 1 1"
+t "прежняя установка сохраняет расширенный профиль" same "$(now WS_PROFILE) $(grep -c '&fp=chrome' "$T/etc/client/vless.txt") $(sed -n 's/^    server: //p' "$T/etc/client/clash.yaml")" "extended 1 vpn.example.com"
+t "обновление удаляет старый кэш адресов из состояния и профиля" not grep -qE '^CF_IPS=|192[.]0[.]2[.]6[12]' "$T/etc/state.env" "$T/etc/client/clash.yaml"
 cp "$T/etc/client/clash.yaml" "$T/previous.yaml"
 install_vless --ws-profile simple
 install_vless
@@ -555,26 +553,25 @@ t "--site с другим словом: ошибка" refuse_srv "неправи
 t "меню: цифра 2 и свой адрес" same "$(srv eval 'exec 3<<<$'"'"'2\nhttps://example.com/'"'"'; ST=(); choose_site 2>/dev/null; echo "$O_SITE $O_DECOY"')" "redirect https://example.com/"
 t "меню: Enter — простой сайт, адрес не спрашивает" same "$(srv eval 'exec 3<<<""; ST=(); choose_site 2>/dev/null; echo "$O_SITE $O_DECOY"')" "page "
 
-echo "Профиль Clash и адреса Cloudflare"
-clash() { srv eval "ST[CF_IPS]='$1'; render_clash $2 $3"; } # адреса vless mieru
-clash "104.16.0.1 104.16.0.2" 1 1 >"$T/c-both"; clash "104.16.0.1 104.16.0.2" 1 0 >"$T/c-vless"; clash "" 1 0 >"$T/c-domain"; clash "" 0 1 >"$T/c-mieru"
-for w in xhttp grpc; do way $w "ST[CF_IPS]='104.16.0.1 104.16.0.2'; render_clash 1 1" >"$T/c-$w"; done # их проверят и все общие проверки ниже
+echo "Профиль Clash"
+srv render_clash 1 1 >"$T/c-both"
+srv render_clash 1 0 >"$T/c-vless"
+srv render_clash 0 1 >"$T/c-mieru"
+for w in xhttp grpc; do way "$w" 'render_clash 1 1' >"$T/c-$w"; done
 group() { sed -n '/^proxy-groups:/,/^rules:/p' "$T/$1" | awk -v g="$2" '$1 == "-" { on = ($3 == g); next } /^    / && on' | sed 's/^ *//' | paste -sd ' '; } # файл группа
 field() { grep -E "^ +$2: " "$T/$1" | sed 's/.*: //' | sort | uniq -c | tr -s ' ' | sed 's/^ //' | paste -sd ' '; }
 CHECK="url: https://www.gstatic.com/generate_204 interval: 120 lazy: false tolerance: 50"
 srv eval 'ST[WS_PROFILE]=simple; render_clash 1 1' >"$T/ws-mieru"
 t "простой WS с mieru: первым идёт домен, вторым резерв" same "$(group ws-mieru WIRED)" "type: fallback proxies: [WIRED WS, mieru] $CHECK"
-t "добавление mieru не возвращает IP Cloudflare, Chrome или старые правила" not grep -qE 'vless-cf-|client-fingerprint|GEOSITE|GEOIP|^dns:' "$T/ws-mieru"
-KNOWN=$(sed -n 's/^readonly CF_KNOWN="\(.*\)"$/\1/p' server.sh)
-CF8="vless-cf-1, vless-cf-2, vless-cf-3, vless-cf-4, vless-cf-5, vless-cf-6, vless-cf-7, vless-cf-8"
-t "WIRED: адреса Cloudflare, потом mieru, домен последним" same "$(group c-both WIRED)" "type: fallback proxies: [$CF8, mieru, vless-ws] $CHECK"
-t "WIRED с XHTTP и gRPC: порядок тот же" same "$(group c-xhttp WIRED) | $(group c-grpc WIRED)" "type: fallback proxies: [$CF8, mieru, vless-xhttp] $CHECK | type: fallback proxies: [$CF8, mieru, vless-grpc] $CHECK"
-node() { sed -n '/^  - name: vless-cf-2$/,/^  - name: /p' "$T/$1" | sed '1,/skip-cert-verify/d; $d' | sed 's/^    //' | paste -sd '|'; } # чем узел отличается от других способов
+t "добавление mieru сохраняет простой профиль WS" not grep -qE 'client-fingerprint|GEOSITE|GEOIP|^dns:' "$T/ws-mieru"
+t "WIRED выбирает домен VLESS, затем резервный mieru" same "$(group c-both WIRED)" "type: fallback proxies: [vless-ws, mieru] $CHECK"
+t "WIRED с XHTTP и gRPC сохраняет порядок узлов" same "$(group c-xhttp WIRED) | $(group c-grpc WIRED)" "type: fallback proxies: [vless-xhttp, mieru] $CHECK | type: fallback proxies: [vless-grpc, mieru] $CHECK"
+node() { sed -n '/^  - name: vless-/,/^  - name: /p' "$T/$1" | sed '1,/skip-cert-verify/d; $d' | sed 's/^    //' | paste -sd '|'; }
 t "узлы WebSocket, XHTTP и gRPC" same "$(node c-both) $(node c-xhttp) $(node c-grpc)" \
     "ws-opts:|  path: /0a1b2c3d4e5f|  headers:|    Host: vpn.example.com alpn: [h2]|xhttp-opts:|  path: $XPATH|  host: vpn.example.com|  mode: auto grpc-opts:|  grpc-service-name: \"$GRPC\""
 the_rest() { local w; for w in xhttp grpc; do diff <(sed '/^    network: /,/^  - name: \|^$/{/^    \(network\|alpn\|ws-opts\|xhttp-opts\|grpc-opts\): \?/d; /^      /d}; s/vless-ws/vless-any/' "$T/c-both") <(sed '/^    network: /,/^  - name: \|^$/{/^    \(network\|alpn\|ws-opts\|xhttp-opts\|grpc-opts\): \?/d; /^      /d}; s/vless-'$w'/vless-any/' "$T/c-$w") || return 1; done; }
 t "остальной профиль от способа не зависит: DNS, адреса, группа, правила" the_rest
-t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [$CF8, vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
+t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
 flat() { local f; for f in "$T"/c-*; do same "$(sed -n '/^proxy-groups:/,/^rules:/s/^  - name: //p' "$f")" WIRED && ! grep -n CLOUDFLARE "$f" || return 1; done; }
 t "группа одна, вложенной CLOUDFLARE нет" flat
 often() {
@@ -601,66 +598,33 @@ defined() { # каждое имя в группах — это узел или �
     for f in "$T"/c-*; do same "$(sed -n 's/^    proxies: \[\(.*\)\]$/\1/p' "$f" | tr -d ' ' | tr ',' '\n' | sort -u)" "$(sed -n 's/^  - name: //p' "$f" | grep -vx WIRED | sort)" || return 1; done
 }
 t "группы собраны из узлов этого же файла, лишних узлов нет" defined
-t "узлы: адреса домена, общие адреса, сам домен" same "$(sed -n 's/^    server: //p' "$T/c-vless" | paste -sd ' ')" "104.16.0.1 104.16.0.2 $KNOWN vpn.example.com"
-t "у каждого узла свой servername, Host, uuid, путь и TLS" same "$(for k in servername Host uuid path tls skip-cert-verify; do field c-vless $k; done | paste -sd ' ')" \
-    "9 vpn.example.com 9 vpn.example.com 9 11111111-2222-4333-8444-555555555555 9 /0a1b2c3d4e5f 9 true 9 false"
-pool() { srv eval "ST[CF_IPS]='$1'; cf_pool"; }
-pool_ok() { # какие бы адреса ни были у домена: все общие на месте, без повторов, все из Cloudflare
-    local own p ip n
-    while IFS= read -r own; do
-        ST[CF_IPS]=$own
-        p=$(cf_pool | tr ' ' '\n')
-        n=$(wc -l <<<"$p")
-        for ip in $p; do is_cf_ip "$ip" || { echo "не Cloudflare: $ip"; return 1; }; done
-        ((n >= 6 && n <= 12 && n == $(sort -u <<<"$p" | wc -l))) || { echo "адресов $n: «$own» → $p"; return 1; }
-        for ip in $KNOWN; do grep -qxF "$ip" <<<"$p" || { echo "нет $ip: «$own» → $p"; return 1; }; done
-    done < <(printf '%s\n' "" 104.16.0.1 "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 104.16.0.7 104.16.0.8" "$KNOWN" "$(cut -d ' ' -f 1,2 <<<"$KNOWN")" "$(cut -d ' ' -f 3,4 <<<"$KNOWN")" "$(cut -d ' ' -f 1 <<<"$KNOWN") 104.16.0.1")
+t "VLESS использует только домен установки" same "$(field c-vless server)" "1 vpn.example.com"
+t "совпадают servername, Host, uuid, путь и TLS" same "$(for k in servername Host uuid path tls skip-cert-verify; do field c-vless $k; done | paste -sd ' ')" \
+    "1 vpn.example.com 1 vpn.example.com 1 11111111-2222-4333-8444-555555555555 1 /0a1b2c3d4e5f 1 true 1 false"
+profile_for() {
+    ST[DOMAIN]=other.example.net ST[TRANSPORT]=$1 ST[WS_PROFILE]=$2
+    ST[CF_IPS]=192.0.2.61 ST[GUEST_UUID]=guest ST[XHTTP_PATH]=/sample ST[GRPC_SERVICE]=sample
+    if [[ $3 == guest ]]; then render_guest clash.yaml; else render_clash 1 0; fi
 }
-t "пул: общие адреса всегда есть, без повторов, только Cloudflare" srv pool_ok
-t "пул: общие адреса — те, что договорились" same "$KNOWN" "104.21.29.85 172.67.148.165 188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
-t "пул: у домена нет адресов — только общие" same "$(pool "")" "$KNOWN"
-t "пул: свои первыми, не больше шести" same "$(pool "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 104.16.0.7")" "104.16.0.1 104.16.0.2 104.16.0.3 104.16.0.4 104.16.0.5 104.16.0.6 $KNOWN"
+only_domain() {
+    local tr profile kind out
+    for tr in ws xhttp grpc; do
+        for profile in simple extended; do
+            for kind in owner guest; do
+                out=$(srv profile_for "$tr" "$profile" "$kind") || return 1
+                same "$(sed -n 's/^    server: //p' <<<"$out")" other.example.net || return 1
+                same "$(sed -n 's/^    servername: //p' <<<"$out")" other.example.net || return 1
+            done
+        done
+    done
+}
+t "в профилях владельца и гостя адрес узла берётся только из домена" only_domain
 dns() { grep -E "^ +\"?$1\"?: " "$T/c-both" | sed 's/^[^[]*//'; }
 DIRECT_DNS='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
 t "DNS: адрес сервера узнаём у 1.1.1.1 и 8.8.8.8" same "$(dns default-nameserver) $(dns proxy-server-nameserver)" "[1.1.1.1, 8.8.8.8] $DIRECT_DNS"
 t "DNS: российские сайты — напрямую, мимо VPN" same "$(dns direct-nameserver) $(dns geosite:category-ru) $(dns '\+\.ru.*')" "$DIRECT_DNS $DIRECT_DNS $DIRECT_DNS"
 t "DNS: остальные сайты — через VPN" same "$(dns nameserver)" '["https://1.1.1.1/dns-query#WIRED", "https://8.8.8.8/dns-query#WIRED"]'
 t "DNS Яндекса нигде нет" not grep -nE '77\.88\.' server.sh "$T"/c-*
-cf_edges() { # адреса из двух половин: чужих адресов в проекте быть не должно
-    local want a b
-    while read -r want a b; do
-        if is_cf_ip "$a.$b"; then [[ $want == да ]]; else [[ $want == нет ]]; fi || { echo "ошибка: $a.$b, должно быть $want"; return 1; }
-    done <<'EOF'
-да 104.16 0.0
-да 104.23 255.255
-да 104.27 255.255
-да 172.64 0.1
-да 172.71 255.255
-да 188.114 96.7
-да 162.159 1.1
-да 131.0 75.255
-нет 104.15 255.255
-нет 104.28 0.0
-нет 172.63 255.255
-нет 172.72 0.0
-нет 188.114 112.0
-нет 131.0 76.0
-нет 198.18 0.106
-нет 192.0 2.10
-нет 1.1 1
-нет abc def
-EOF
-}
-t "сети Cloudflare: границы" srv cf_edges
-# Ответы DNS: порядок разный, есть повторы, CNAME и адрес самого сервера
-NET='log() { :; }; curl() { case "$*" in *1.1.1.1/dns-query*) echo "{\"Answer\":[{\"type\":5,\"data\":\"a.example.net.\"},{\"type\":1,\"data\":\"104.16.0.2\"},{\"type\":1,\"data\":\"104.16.0.1\"}]}";; *dns.google/resolve*) echo "{\"Answer\": [{\"type\": 1, \"data\": \"104.16.0.1\"}, {\"type\": 1, \"data\": \"192.0.2.10\"}]}";; esac; }
-    dig() { case "$*" in *"NS vpn.example.com "*) ;; *"NS example.com "*) echo "ada.ns.cloudflare.com."; echo "ns1.example.net.";; *"A vpn.example.com @ada.ns.cloudflare.com."*) echo 104.16.0.3; echo ";; timed out";; esac; }'
-refresh() { srv eval "$NET; $1; cf_refresh 2>/dev/null; st CF_IPS"; }
-t "ответы 1.1.1.1, dns.google и DNS зоны: без повторов, по порядку" same "$(srv eval "$NET; domain_ips vpn.example.com" | paste -sd ' ')" "104.16.0.1 104.16.0.2 104.16.0.3 192.0.2.10"
-t "адрес самого сервера в профиль не попадает" same "$(refresh :)" "104.16.0.1 104.16.0.2 104.16.0.3"
-t "DNS молчит: прежние адреса остаются" same "$(refresh 'curl() { return 7; }; dig() { return 9; }; ST[CF_IPS]="104.16.0.7 104.16.0.8"')" "104.16.0.7 104.16.0.8"
-t "первая установка без DNS: явно предупреждаем об общих адресах" grep -q 'только общие адреса' <<<"$(srv eval 'log() { :; }; domain_ips() { :; }; cf_refresh' 2>&1)"
-t "облако выключили: своих адресов у домена больше нет" same "$(refresh 'curl() { echo "{\"Answer\":[{\"data\":\"192.0.2.10\"}]}"; }; dig() { :; }; ST[CF_IPS]=104.16.0.7')" ""
 
 echo "Подписка"
 TOKEN=$(printf 'ab%.0s' {1..24}) # выдуманный: 48 знаков

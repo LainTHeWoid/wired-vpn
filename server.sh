@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.8 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.9 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.8"
+readonly WV_VERSION="0.2.9"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -45,10 +45,6 @@ readonly NGX=/etc/nginx/conf.d/wired-vpn.conf
 readonly ACME_ROOT=/var/www/wired-vpn-acme
 readonly SUB_ROOT=/var/www/wired-sub # подписка: $SUB_ROOT/<токен>/clash.yaml и vless.txt
 readonly SITE_ROOT=/var/www/wired-site # сайт-заглушка: $SITE_ROOT/<домен>/index.html и остальные страницы
-# Сети Cloudflare, https://www.cloudflare.com/ips-v4
-readonly CF_NETS="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
-# Общие адреса Cloudflare из разных сетей. Доступность конкретного домена через них не гарантирована.
-readonly CF_KNOWN="104.21.29.85 172.67.148.165 188.114.96.0 188.114.97.0 104.21.32.1 172.67.160.1"
 readonly LE_HOOK=/etc/letsencrypt/renewal-hooks/deploy/wired-vpn-nginx.sh
 readonly CF_INI=$ETC/cloudflare.ini
 readonly MITA_JSON=$ETC/mita.json
@@ -334,6 +330,7 @@ state_load() {
     while IFS= read -r line; do
         if [[ $line =~ ^([A-Z0-9_]+)=(.*)$ ]]; then ST[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
     done <"$STATE"
+    unset 'ST[CF_IPS]' # при следующем сохранении убираем кэш адресов старых версий
 }
 
 state_save() {
@@ -2186,90 +2183,20 @@ EOF
 EOF
 }
 
-is_cf_ip() { # адрес из сетей Cloudflare?
-    is_ipv4 "$1" || return 1
-    local a b c d len ip net
-    IFS=. read -r a b c d <<<"$1"
-    ip=$((10#$a << 24 | 10#$b << 16 | 10#$c << 8 | 10#$d))
-    for net in $CF_NETS; do
-        IFS=./ read -r a b c d len <<<"$net"
-        (((ip ^ (a << 24 | b << 16 | c << 8 | d)) >> (32 - len))) || return 0
-    done
-    return 1
-}
-
-doh_a() { # адрес_DoH домен [параметры curl...] — IPv4 домена
-    local url=$1 d=$2
-    shift 2
-    curl -fsS -m 6 "$@" -H 'accept: application/dns-json' "$url?name=$d&type=A" 2>/dev/null |
-        grep -oE '"data":[[:space:]]*"[0-9.]+"' | grep -oE '[0-9.]+' || true
-}
-
-zone_a() { # домен — то же у DNS-серверов самой зоны. Только если на сервере есть dig
-    command -v dig >/dev/null || return 0
-    local z=$1 ns="" s
-    while [[ $z == *.* && -z $ns ]]; do
-        ns=$(dig +short +time=2 +tries=1 NS "$z" @1.1.1.1 2>/dev/null | grep -iE '^[a-z0-9.-]+\.cloudflare\.com\.$' | sed 2q || true)
-        z=${z#*.}
-    done
-    for s in $ns; do dig +short +time=2 +tries=1 A "$1" "@$s" 2>/dev/null | grep -E '^[0-9.]+$' || true; done
-}
-
-# Спрашиваем мимо DNS самого сервера: у него в кэше может быть старая запись
-domain_ips() { # домен — все его IPv4 без повторов, порядок всегда один
-    {
-        doh_a https://1.1.1.1/dns-query "$1" &
-        doh_a https://dns.google/resolve "$1" --resolve dns.google:443:8.8.8.8 &
-        zone_a "$1" &
-        wait
-    } | sort -uV
-}
-
-# Адреса Cloudflare, на которые указывает домен. Всё остальное отбрасываем: без оранжевого облака домен
-# указывает на сам сервер, а его адреса в профиле VLESS быть не должно
-cf_refresh() {
-    local d ip got="" all=()
-    d=$(st DOMAIN)
-    mapfile -t all < <(domain_ips "$d")
-    for ip in "${all[@]}"; do if is_cf_ip "$ip"; then got+="${got:+ }$ip"; fi; done
-    if ((${#all[@]} == 0)); then
-        if [[ -n $(st CF_IPS) ]]; then
-            warn "DNS не вернул IPv4. В профиле Clash остались прежние адреса домена."
-        else
-            warn "DNS не вернул IPv4. В vless-cf-* только общие адреса Cloudflare. Проверьте узел по имени домена из сети клиента."
-        fi
-        return 0
-    fi
-    ST[CF_IPS]=$got
-    if [[ -n $got ]]; then
-        got=$(cf_pool)
-        ok "Адреса Cloudflare в профиле Clash: ${got// /, }"
-    else warn "Среди IPv4 домена $d нет адресов Cloudflare. Проверьте DNS и режим Proxied. При прямом подключении виден IP сервера."; fi
-}
-
-# Адреса для профиля Clash без повторов: свои у домена (до шести), потом общие. Это только кандидаты,
-# рабочий выбирает клиент из своей сети
-cf_pool() {
-    local ip pool=()
-    read -ra pool <<<"$(st CF_IPS)"
-    pool=("${pool[@]:0:6}")
-    for ip in $CF_KNOWN; do [[ " ${pool[*]} " == *" $ip "* ]] || pool+=("$ip"); done
-    echo "${pool[*]}"
-}
-
-clash_vless() { # имя адрес
-    local tr
+clash_vless() { # имя узла
+    local tr domain
     tr=$(transport)
+    domain=$(st DOMAIN)
     cat <<EOF
   - name: $1
     type: vless
-    server: $2
+    server: $domain
     port: 443
     uuid: $(st VLESS_UUID)
     network: $tr
     tls: true
     udp: true
-    servername: $(st DOMAIN)
+    servername: $domain
 EOF
     simple_ws || echo '    client-fingerprint: chrome'
     echo '    skip-cert-verify: false'
@@ -2278,7 +2205,7 @@ EOF
     alpn: [h2]
     xhttp-opts:
       path: $(st XHTTP_PATH)
-      host: $(st DOMAIN)
+      host: $domain
       mode: auto
 EOF
         grpc) cat <<EOF ;;
@@ -2289,7 +2216,7 @@ EOF
     ws-opts:
       path: $(st WS_PATH)
       headers:
-        Host: $(st DOMAIN)
+        Host: $domain
 EOF
     esac
 }
@@ -2341,7 +2268,7 @@ tun:
 
 proxies:
 EOF
-    clash_vless "WIRED WS" "$(st DOMAIN)"
+    clash_vless "WIRED WS"
     if (($1)); then
         clash_mieru
         clash_fallback "WIRED WS" mieru
@@ -2363,7 +2290,7 @@ render_clash() { # vless(0|1) mieru(0|1)
         render_simple_ws "$2"
         return
     fi
-    local main=() ip
+    local main=()
     # Напрямую, мимо VPN. Первым отвечает DoH или обычный DNS: если провайдер закрыл одно, работает другое
     local dns='["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", 1.1.1.1, 8.8.8.8]'
     cat <<EOF
@@ -2391,19 +2318,12 @@ dns:
 proxies:
 EOF
     if (($1)); then
-        # Один и тот же сервер через разные адреса Cloudflare. DNS для них не нужен
-        for ip in $(cf_pool); do
-            main+=("vless-cf-$((${#main[@]} + 1))")
-            clash_vless "${main[-1]}" "$ip"
-        done
+        main+=("vless-$(transport)")
+        clash_vless "${main[0]}"
     fi
     if (($2)); then
         main+=(mieru)
         clash_mieru
-    fi
-    if (($1)); then
-        main+=("vless-$(transport)")
-        clash_vless "${main[-1]}" "$(st DOMAIN)"
     fi
     clash_fallback "${main[@]}"
     clash_rules
@@ -2476,7 +2396,6 @@ write_guest_files() {
 
 write_client_files() {
     local v=0 m=0 f
-    if [[ $(st VLESS) == 1 ]] && ! simple_ws; then cf_refresh; fi
     for f in vless.txt mieru.txt mieru-client.json clash.yaml; do tx_save "$CLIENT/$f"; done
     rm -f "$CLIENT"/{vless.txt,mieru.txt,mieru-client.json,clash.yaml}
     [[ $(st VLESS) != 1 ]] || { v=1; vless_link >"$CLIENT/vless.txt"; }
@@ -2684,7 +2603,6 @@ cmd_install_vless() {
     rm -f "$ETC/nginx.tmp"
     check_vless_local "$domain" "$secret" "$O_SITE" "$tr" || die "проверка на сервере не прошла"
 
-    [[ $was == "$domain" ]] || unset 'ST[CF_IPS]' # адреса были от другого домена
     ST[VLESS]=1 ST[DOMAIN]=$domain ST[LE_EMAIL]=$email ST[CERT_METHOD]=$cert ST[SITE]=$O_SITE
     ST[TRANSPORT]=$tr ST[WS_PROFILE]=$ws_profile ST[$(tr_port_key "$tr")]=$xport ST[$(tr_key "$tr")]=$secret ST[VLESS_UUID]=$uuid ST[VLESS_EXIT]=$exit_mode
     if [[ $O_SITE == redirect ]]; then ST[DECOY]=$decoy
@@ -3067,7 +2985,7 @@ remove_vless() {
     if nginx -t >>"$LOG" 2>&1; then run systemctl reload-or-restart nginx; else warn "В чужих настройках nginx ошибка, не перезапускаю: nginx -t"; fi
     for s in $(st SITES); do site_remove "$s"; done
     fw_revoke 80/tcp 443/tcp
-    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[SITE]' 'ST[SITES]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' 'ST[CF_IPS]' \
+    unset 'ST[VLESS]' 'ST[DOMAIN]' 'ST[LE_EMAIL]' 'ST[CERT_METHOD]' 'ST[SITE]' 'ST[SITES]' 'ST[DECOY]' 'ST[XRAY_PORT]' 'ST[VLESS_UUID]' 'ST[WS_PATH]' 'ST[VLESS_EXIT]' 'ST[SUB_TOKEN]' \
         'ST[TRANSPORT]' 'ST[WS_PROFILE]' 'ST[XHTTP_PATH]' 'ST[XHTTP_PORT]' 'ST[GRPC_SERVICE]' 'ST[GRPC_PORT]' \
         'ST[GUEST_UUID]' 'ST[GUEST_TOKEN]'
     ok "VLESS удалён. Пакеты nginx и certbot оставлены: ими могут пользоваться другие сайты."
@@ -3254,7 +3172,7 @@ VLESS:
   --transport grpc      gRPC, сначала включите его в Cloudflare: Network → gRPC. Не для Ubuntu 22.04
                         При смене способа ключи не меняются. Без параметра остаётся прежний способ
   --ws-profile simple   WebSocket по домену без заданного отпечатка TLS (новые установки)
-  --ws-profile extended WebSocket с несколькими адресами Cloudflare и прежними правилами
+  --ws-profile extended WebSocket по домену с прежними правилами DNS и маршрутизации
   --site page           посторонние видят простой сайт, установщик создаст его сам (так по умолчанию)
   --site redirect  --decoy URL      посторонние попадают на другой сайт
   Токен Cloudflare для --cert dns: переменная окружения WIRED_CF_TOKEN

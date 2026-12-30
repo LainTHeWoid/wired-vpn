@@ -1,6 +1,8 @@
 # Личные конфиги с настоящими адресами и ключами
 clash_*.yaml
 clash.yaml
+wired-vpn.yaml
+*.yaml.bak-*
 *.env
 *.ini
 *.key
