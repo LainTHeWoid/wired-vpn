@@ -1,4 +1,4 @@
-# WIRED VPN 0.2.9
+# WIRED VPN 0.2.10
 
 Установщик VLESS и mieru для VPS с Ubuntu 22.04+ или Debian 12+. Можно установить один протокол или оба. После установки вы получите ссылку для подключения и готовый профиль Clash.
 
@@ -7,7 +7,7 @@
 Подключитесь к серверу по SSH. Выполните команду от имени `root`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.9/install.sh -o /root/wired-install.sh && sh /root/wired-install.sh
+curl -fsSL https://raw.githubusercontent.com/LainTHeWoid/wired-vpn/v0.2.10/install.sh -o /root/wired-install.sh && sh /root/wired-install.sh
 ```
 
 Если вы скачали ZIP, распакуйте его на сервере и выполните `sudo sh install.sh` из папки с файлами. После установки открыть меню снова можно командой `sudo wired-vpn`.

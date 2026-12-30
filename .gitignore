@@ -1,8 +1,6 @@
 # Личные конфиги с настоящими адресами и ключами
-clash_*.yaml
-clash.yaml
-wired-vpn.yaml
-*.yaml.bak-*
+*.yaml
+*.yaml.bak*
 *.env
 *.ini
 *.key
@@ -12,17 +10,10 @@ vless.txt
 mieru.txt
 mieru-client.json
 wired-report.txt
-*.yaml.bak
-*-domain-default.yaml
-*-domain-chrome.yaml
-*-domain-safari.yaml
-*-ip-default.yaml
-*-ip-chrome.yaml
-*-ip-safari.yaml
-results-*.csv
-__pycache__/
 
-# Исходная анимация и локальные архивы
+# Локальные файлы
+*.csv
+__pycache__/
 /*.gif
 /*.zip
 /*.bundle

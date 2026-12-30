@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WIRED VPN 0.2.9 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
+# WIRED VPN 0.2.10 — установка на сервер (Ubuntu 22.04+ / Debian 12+)
 #
 #   Схема 1: клиент → Cloudflare → nginx:443 (TLS) → Xray VLESS+WS 127.0.0.1:10000 → сайт
 #   Схема 2: клиент → mita (mieru, TCP+UDP 30443)  → IP сервера | WARP | второй IP → сайт
@@ -19,7 +19,7 @@ export LC_ALL=C.UTF-8
 export HOME=${HOME:-/root} # cloud-init запускает команды без HOME
 
 # ---------- версии и контрольные суммы ----------
-readonly WV_VERSION="0.2.9"
+readonly WV_VERSION="0.2.10"
 readonly XRAY_VERSION="26.11.9"
 readonly XRAY_SHA_AMD64="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
 readonly XRAY_SHA_ARM64="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be"
@@ -3154,8 +3154,7 @@ wired-vpn guest add              добавить второго пользов�
 wired-vpn guest show             показать только его ссылки
 wired-vpn guest rotate           заменить его ключ и адрес подписки
 wired-vpn guest remove           отключить его доступ
-wired-vpn status                проверка
-wired-vpn preview                показать финальную анимацию в терминале
+wired-vpn status                 проверка
 wired-vpn uninstall [vless|mieru|all] [--purge]
 
 Общие параметры:
@@ -3222,7 +3221,6 @@ main() {
         ((${#ARGS[@]} == 2 && !O_ROTATE)) || die "Выберите guest add, show, rotate или remove"
     fi
     case $cmd in help | --help | -h) cmd_help; return 0 ;; version) echo "$WV_VERSION"; return 0 ;; esac
-    if [[ $cmd == preview ]]; then open_tty; celebrate; return 0; fi
     need_root
     trap 'on_err $? $LINENO' ERR
     trap on_signal INT TERM HUP

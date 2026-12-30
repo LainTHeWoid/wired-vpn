@@ -21,8 +21,6 @@ jobs:
         run: |
           git archive HEAD | tar -tf - | LC_ALL=C sort > "$RUNNER_TEMP/archive.txt"
           printf '%s\n' README.md SHA256SUMS install.sh server.sh success.txt uninstall.sh | diff -u - "$RUNNER_TEMP/archive.txt"
-      - name: PyYAML
-        run: python3 -c 'import yaml' || python3 -m pip install PyYAML
       - name: nginx
         run: command -v nginx || { sudo apt-get update && sudo apt-get install -y nginx; }
       - name: ShellCheck and installer tests

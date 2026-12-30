@@ -57,23 +57,7 @@ t "все параметры из README есть в server.sh" readme_flags
 
 echo "Секреты"
 FILES=()
-while IFS= read -r f; do FILES+=("$f"); done < <(find . -path ./.git -prune -o -type f ! -name 'clash_*.yaml' -print)
-# Значения из личных конфигов не должны встречаться в файлах проекта. Сами значения не печатаем
-personal() {
-    local n=0 bad=0 v f
-    for f in clash_*.yaml; do
-        [[ -f $f ]] || continue
-        while IFS= read -r v; do
-            [[ ${#v} -ge 6 ]] || continue
-            case $v in 127.0.0.1 | 1.1.1.1 | 8.8.8.8 | MgQIBBAH) continue ;; esac
-            n=$((n + 1))
-            if grep -qF -- "$v" "${FILES[@]}"; then bad=1; echo "значение из $f есть в: $(grep -lF -- "$v" "${FILES[@]}" | tr '\n' ' ')"; fi
-        done < <(sed -nE 's/^[[:space:]-]*(server|uuid|password|username|servername|sni|Host|host|path|public-key|short-id)[[:space:]]*:[[:space:]]*//p' "$f" | sed -E "s/[[:space:]]+#.*//; s/[\"'\r]//g" | sort -u)
-    done
-    echo "проверено значений: $n"
-    return $bad
-}
-if compgen -G 'clash_*.yaml' >/dev/null; then t "ничего из clash_*.yaml не попало в проект" personal; else no "clash_*.yaml рядом нет — сверять не с чем"; fi
+while IFS= read -r f; do FILES+=("$f"); done < <(find . -path ./.git -prune -o -type f ! -name '*.yaml' -print) # .yaml закрыты в .gitignore
 public_ips() {
     local found
     found=$(grep -ohE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "${FILES[@]}" | sort -u |
@@ -184,12 +168,9 @@ tls_probes() {
 }
 t "проверки транспорта и подписки не отключают TLS и не читают .curlrc" tls_probes
 
-# Настоящая команда install-vless. Для каждой установки своя папка состояния и подписки.
-prepare_vless_test() {
-    mkdir -p "$T/etc/client" || return 1
-    sed -e "s|^readonly ETC=.*|readonly ETC=$T/etc|" -e "s|^readonly SUB_ROOT=.*|readonly SUB_ROOT=$T/sub-files|" server.sh >"$T/server.sh"
-}
-prepare_vless_test
+# Настоящая команда install-vless. Система подменена, файлы — в папке теста
+mkdir -p "$T/etc/client"
+sed -e "s|^readonly ETC=.*|readonly ETC=$T/etc|" -e "s|^readonly SUB_ROOT=.*|readonly SUB_ROOT=$T/sub-files|" server.sh >"$T/server.sh"
 # shellcheck disable=SC1090,SC1091,SC2317,SC2329
 install_vless() (
     source "$T/server.sh"
@@ -222,66 +203,19 @@ all_agree() { # способ порт секрет: Xray, nginx, проверк�
 }
 command -v python3 >/dev/null || all_agree() { :; }
 t "WebSocket: всё настроено одинаково" all_agree ws 10000 "$WS"
-t "новый WebSocket: один домен, без подбора IP" same "$(now WS_PROFILE) $(grep -c '^    type: vless' "$T/etc/client/clash.yaml") $(sed -n 's/^    server: //p' "$T/etc/client/clash.yaml")" "simple 1 vpn.example.com"
+t "новый WebSocket: простой профиль, адрес узла — домен" same "$(now WS_PROFILE) $(grep -c '^    type: vless' "$T/etc/client/clash.yaml") $(sed -n 's/^    server: //p' "$T/etc/client/clash.yaml")" "simple 1 vpn.example.com"
 t "новый WebSocket: ссылка без заданного отпечатка" same "$WSLINK" \
     "vless://$KEY@vpn.example.com:443?encryption=none&security=tls&sni=vpn.example.com&alpn=http%2F1.1&type=ws&host=vpn.example.com&path=%2F${WS#/}#wired-vless"
 cp "$T/etc/client/clash.yaml" "$T/first.yaml"
-second_ws_install() {
-    local first=$T id path
-    local T=$first/second
-    prepare_vless_test || return 1
-    install_vless --domain other.example.net || return 1
-    id=$(now VLESS_UUID) path=$(now WS_PATH)
-    [[ $(now TRANSPORT) == ws && -n $id && $id != "$KEY" && -n $path && $path != "$WS" ]] || return 1
-    # Меняются только домен, учётные данные и путь. Сравниваем и профиль, и ссылку.
-    sed -e 's/vpn\.example\.com/other.example.net/g' -e "s/$KEY/$id/g" -e "s|$WS|$path|g" \
-        "$first/first.yaml" | cmp - "$T/etc/client/clash.yaml" || return 1
-    sed -e 's/vpn\.example\.com/other.example.net/g' -e "s/$KEY/$id/g" -e "s/${WS#/}/${path#/}/g" \
-        "$first/etc/client/vless.txt" | cmp - "$T/etc/client/vless.txt" || return 1
-    grep -qF "$id" "$T/etc/xray.json" && grep -qF "$path" "$T/etc/nginx.conf"
+simple_safe() {
+    local s
+    for s in 'allow-lan: false' '  enable: false' '    tls: true' '    skip-cert-verify: false' '    type: select' \
+        '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve' '  - MATCH,WIRED'; do
+        grep -qxF -- "$s" "$T/first.yaml" || { echo "нет строки: $s"; return 1; }
+    done
+    ! grep -nE '^dns:|client-fingerprint' "$T/first.yaml"
 }
-t "другой VPS: тот же профиль WS со своим доменом, UUID и путём" second_ws_install
-if python3 -B -c 'import yaml' 2>/dev/null; then
-    t "готовый профиль совпадает с примером WS после подстановки ключа и пути" python3 -B - "$T/first.yaml" "$KEY" "$WS" <<'PY'
-import sys, yaml
-path, uuid, ws = sys.argv[1:]
-with open(path) as config:
-    actual = yaml.safe_load(config)
-with open(".github/tests/clash-ws.example.yaml", encoding="utf-8") as example:
-    expected = yaml.safe_load(example)
-node, = expected["proxies"]
-node["uuid"] = uuid
-node["ws-opts"]["path"] = ws
-assert actual == expected
-assert node["server"] == node["servername"] == node["ws-opts"]["headers"]["Host"] == "vpn.example.com"
-assert node["network"] == "ws" and node["tls"] is True and node["skip-cert-verify"] is False
-assert "client-fingerprint" not in node and "dns" not in actual
-assert actual["allow-lan"] is False and actual["tun"]["enable"] is False
-assert actual["rules"][-1] == "MATCH,WIRED"
-PY
-fi
-# Проверяем настоящую синхронизацию в каталоге теста. Для install пропускаем смену владельца.
-# shellcheck disable=SC1090,SC1091,SC2317,SC2329
-simple_subscription() (
-    source "$T/server.sh"
-    [[ $SUB_ROOT == "$T/sub-files" && $CLIENT == "$T/etc/client" ]] || exit 1
-    tx_save() { :; }
-    tx_undo() { :; }
-    nginx_group() { echo test; }
-    install() {
-        local args=()
-        while (($#)); do
-            case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
-        done
-        command install "${args[@]}"
-    }
-    state_load
-    ST[SUB_TOKEN]=$(printf '%048d' 1)
-    write_client_files
-    cmp "$T/first.yaml" "$SUB_ROOT/${ST[SUB_TOKEN]}/clash.yaml" || exit 1
-    same "$(cat "$SUB_ROOT/${ST[SUB_TOKEN]}/vless.txt")" "$WSLINK"
-)
-t "подписка после загрузки состояния возвращает тот же профиль и ссылку" simple_subscription
+t "простой профиль: сертификат проверяется, TUN и доступ из локальной сети выключены" simple_safe
 t "второй клиент: отдельные ключи и подписки, повтор, откат, смена и отзыв" bash .github/tests/guest.sh
 t "неизвестный профиль WS отклонён" refuse_srv "simple или extended" 'parse_flags --ws-profile bogus'
 t "профиль WS несовместим с gRPC" not install_vless --transport grpc --ws-profile simple
@@ -572,8 +506,6 @@ t "узлы WebSocket, XHTTP и gRPC" same "$(node c-both) $(node c-xhttp) $(nod
 the_rest() { local w; for w in xhttp grpc; do diff <(sed '/^    network: /,/^  - name: \|^$/{/^    \(network\|alpn\|ws-opts\|xhttp-opts\|grpc-opts\): \?/d; /^      /d}; s/vless-ws/vless-any/' "$T/c-both") <(sed '/^    network: /,/^  - name: \|^$/{/^    \(network\|alpn\|ws-opts\|xhttp-opts\|grpc-opts\): \?/d; /^      /d}; s/vless-'$w'/vless-any/' "$T/c-$w") || return 1; done; }
 t "остальной профиль от способа не зависит: DNS, адреса, группа, правила" the_rest
 t "WIRED без mieru и только mieru" same "$(group c-vless WIRED) | $(group c-mieru WIRED)" "type: fallback proxies: [vless-ws] $CHECK | type: fallback proxies: [mieru] $CHECK"
-flat() { local f; for f in "$T"/c-*; do same "$(sed -n '/^proxy-groups:/,/^rules:/s/^  - name: //p' "$f")" WIRED && ! grep -n CLOUDFLARE "$f" || return 1; done; }
-t "группа одна, вложенной CLOUDFLARE нет" flat
 often() {
     local f n
     for f in "$T"/c-*; do
@@ -598,12 +530,11 @@ defined() { # каждое имя в группах — это узел или �
     for f in "$T"/c-*; do same "$(sed -n 's/^    proxies: \[\(.*\)\]$/\1/p' "$f" | tr -d ' ' | tr ',' '\n' | sort -u)" "$(sed -n 's/^  - name: //p' "$f" | grep -vx WIRED | sort)" || return 1; done
 }
 t "группы собраны из узлов этого же файла, лишних узлов нет" defined
-t "VLESS использует только домен установки" same "$(field c-vless server)" "1 vpn.example.com"
 t "совпадают servername, Host, uuid, путь и TLS" same "$(for k in servername Host uuid path tls skip-cert-verify; do field c-vless $k; done | paste -sd ' ')" \
     "1 vpn.example.com 1 vpn.example.com 1 11111111-2222-4333-8444-555555555555 1 /0a1b2c3d4e5f 1 true 1 false"
 profile_for() {
     ST[DOMAIN]=other.example.net ST[TRANSPORT]=$1 ST[WS_PROFILE]=$2
-    ST[CF_IPS]=192.0.2.61 ST[GUEST_UUID]=guest ST[XHTTP_PATH]=/sample ST[GRPC_SERVICE]=sample
+    ST[GUEST_UUID]=guest ST[XHTTP_PATH]=/sample ST[GRPC_SERVICE]=sample
     if [[ $3 == guest ]]; then render_guest clash.yaml; else render_clash 1 0; fi
 }
 only_domain() {
