@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Реальные команды и откат с временными файлами. Без root, сети и системных служб.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/etc/client"

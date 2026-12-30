@@ -19,3 +19,8 @@ wired-report.txt
 *-ip-safari.yaml
 results-*.csv
 __pycache__/
+
+# Исходная анимация и локальные архивы
+/*.gif
+/*.zip
+/*.bundle
